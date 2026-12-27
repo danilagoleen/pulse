@@ -1,4 +1,16 @@
 import { Hands, Results, HAND_CONNECTIONS } from "@mediapipe/hands";
+import assets from "./mediapipeHandsAssets.json";
+
+function locateHandsAsset(file: string): string {
+  if (!assets.files.includes(file)) {
+    throw new Error(`Unknown MediaPipe Hands resource: ${file}`);
+  }
+  return new URL(`mediapipe-hands/${assets.version}/${file}`, document.baseURI).href;
+}
+
+function trackingError(stage: string, cause: unknown): Error {
+  return new Error(`Hand tracking ${stage}: ${cause instanceof Error ? cause.message : String(cause)}`);
+}
 
 export interface HandData {
   x: number;
@@ -18,6 +30,7 @@ export class HandTracker {
   private canvasElement: HTMLCanvasElement | null = null;
   private canvasCtx: CanvasRenderingContext2D | null = null;
   private onGesture: ((state: GestureState) => void) | null = null;
+  private onError: ((error: Error) => void) | null = null;
   private isRunning: boolean = false;
   private animationFrameId: number | null = null;
   private isLeftHandNotes: boolean = true;
@@ -36,20 +49,21 @@ export class HandTracker {
   public async initialize(
     videoEl: HTMLVideoElement,
     canvasEl: HTMLCanvasElement,
-    onGesture: (state: GestureState) => void
+    onGesture: (state: GestureState) => void,
+    onError?: (error: Error) => void
   ): Promise<void> {
     console.log("[HandTracker] Initializing...");
     
+    await this.stop();
+    await this.closeHands();
     this.videoElement = videoEl;
     this.canvasElement = canvasEl;
     this.canvasCtx = canvasEl.getContext("2d");
     this.onGesture = onGesture;
+    this.onError = onError ?? null;
 
-    this.hands = new Hands({
-      locateFile: (file) => {
-        return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
-      },
-    });
+    if (!this.canvasCtx) throw new Error("Hand tracking requires a 2D canvas context");
+    this.hands = new Hands({ locateFile: locateHandsAsset });
 
     this.hands.setOptions({
       maxNumHands: 2,
@@ -59,6 +73,12 @@ export class HandTracker {
     });
 
     this.hands.onResults((results) => this.onResults(results));
+    try {
+      await this.hands.initialize();
+    } catch (cause) {
+      await this.closeHands();
+      throw trackingError("initialization failed", cause);
+    }
     
     console.log("[HandTracker] MediaPipe Hands initialized");
   }
@@ -71,14 +91,17 @@ export class HandTracker {
   private async processFrame() {
     if (!this.hands || !this.videoElement || !this.isRunning) return;
 
-    try {
-      await this.hands.send({ image: this.videoElement });
-    } catch (error) {
-      console.error("[HandTracker] Frame processing error:", error);
-    }
+    await this.hands.send({ image: this.videoElement });
 
     if (this.isRunning) {
-      this.animationFrameId = requestAnimationFrame(() => this.processFrame());
+      this.animationFrameId = requestAnimationFrame(() => {
+        this.animationFrameId = null;
+        void this.processFrame().catch((cause: unknown) => {
+          if (!this.isRunning) return;
+          const error = this.failFrame(cause);
+          this.onError?.(error);
+        });
+      });
     }
   }
 
@@ -208,9 +231,14 @@ export class HandTracker {
 
   public async start() {
     if (this.isRunning) return;
+    if (!this.hands || !this.videoElement) throw new Error("Hand tracking is not initialized");
     this.isRunning = true;
     console.log("[HandTracker] Starting...");
-    await this.processFrame();
+    try {
+      await this.processFrame();
+    } catch (cause) {
+      throw this.failFrame(cause);
+    }
   }
 
   public async stop() {
@@ -222,10 +250,26 @@ export class HandTracker {
     console.log("[HandTracker] Stopped");
   }
 
-  public dispose() {
-    this.stop();
-    
-    this.hands?.close();
+  private failFrame(cause: unknown): Error {
+    const error = trackingError("frame failed", cause);
+    void this.stop();
+    this.onGesture?.({ leftHand: null, rightHand: null });
+    console.error("[HandTracker]", error);
+    return error;
+  }
+
+  private async closeHands(): Promise<void> {
+    const hands = this.hands;
     this.hands = null;
+    try {
+      await hands?.close();
+    } catch (cause) {
+      console.error("[HandTracker] Failed to close model:", cause);
+    }
+  }
+
+  public dispose() {
+    void this.stop();
+    void this.closeHands();
   }
 }

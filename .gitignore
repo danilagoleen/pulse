@@ -22,3 +22,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Generated from the locked official MediaPipe package
+/public/mediapipe-hands/

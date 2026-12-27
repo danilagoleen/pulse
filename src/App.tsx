@@ -540,6 +540,12 @@ function App() {
     }
   }, [isSimulating, simY, simX, simPinch, selectedCamelotKey, isLeftHandNotes, canUseExternalMidi]);
 
+  const handleTrackingError = async (error: unknown) => {
+    console.error("[App] Hand tracking error:", error);
+    await stopTracking();
+    alert("Hand tracking stopped: " + (error instanceof Error ? error.message : String(error)) + "\n\nIf camera access failed, check System Preferences → Privacy → Camera");
+  };
+
   const startTracking = async () => {
     if (!videoRef.current || !canvasRef.current || !trackerRef.current) {
       console.error("[App] Missing refs");
@@ -579,14 +585,14 @@ function App() {
       await trackerRef.current.initialize(
         videoRef.current,
         canvasRef.current,
-        handleGesture
+        handleGesture,
+        (error) => { void handleTrackingError(error); }
       );
       await trackerRef.current.start();
       console.log("[App] Tracking started");
       setIsTracking(true);
     } catch (error) {
-      console.error("[App] Camera error:", error);
-      alert("Camera error: " + (error as Error).message + "\n\nCheck System Preferences → Privacy → Camera");
+      await handleTrackingError(error);
     }
   };
 

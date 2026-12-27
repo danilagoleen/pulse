@@ -9,12 +9,15 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "bundle:hands": "node scripts/bundle_mediapipe_hands.mjs",
+    "predev": "npm run bundle:hands",
+    "prebuild": "npm run bundle:hands"
   },
   "dependencies": {
     "@mediapipe/camera_utils": "^0.3.1675466862",
     "@mediapipe/drawing_utils": "^0.3.1675466124",
-    "@mediapipe/hands": "^0.4.1675469240",
+    "@mediapipe/hands": "0.4.1675469240",
     "@mediapipe/tasks-vision": "^0.10.32",
     "@tailwindcss/vite": "^4.2.0",
     "@tauri-apps/api": "^2",
@@ -25,7 +28,8 @@
     "react-dom": "^19.1.0",
     "react-konva": "^19.2.2",
     "tailwindcss": "^4.2.0",
-    "tonal": "^6.4.3"
+    "tonal": "^6.4.3",
+    "tone": "15.1.22"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",
