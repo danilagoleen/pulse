@@ -1,5 +1,6 @@
 import { getKeyFromChromagram, NOTE_NAMES } from '../music/theory';
 import { CircularAudioBuffer } from './CircularAudioBuffer';
+import { buildSpectralScaleFeatures, SpectralScaleFeatures } from '../music/SpectralScaleFeatures';
 
 export interface AudioEngineCallbacks {
   onBPM?: (bpm: number, beatPhase: number, confidence: number) => void;
@@ -10,6 +11,7 @@ export class SmartAudioEngine {
   private audioContext: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private microphone: MediaStreamAudioSourceNode | null = null;
+  private inputGain: GainNode | null = null;
   private stream: MediaStream | null = null;
   private buffer: CircularAudioBuffer | null = null;
   private isRunning: boolean = false;
@@ -21,7 +23,8 @@ export class SmartAudioEngine {
   private readonly STABLE_FRAMES = 3;
   private readonly MIN_FREQ = 60;
   private readonly MAX_FREQ = 2000;
-  private readonly RMS_THRESHOLD = 0.002;
+  private readonly BASE_RMS_THRESHOLD = 0.002;
+  private rmsThreshold = 0.002;
   private readonly CHROMA_SMOOTHING = 0.95;
   private readonly BUFFER_SECONDS = 10;
   
@@ -29,17 +32,22 @@ export class SmartAudioEngine {
   private readonly MAX_BPM = 180;
   private readonly HISTORY_SIZE = 50;
   private onsetTimes: number[] = [];
+  private bpmHistory: number[] = [];
+  private bpmLockCandidate: number | null = null;
+  private bpmLockHits = 0;
   public lastBPM: number = 120;
   public _confidence: number = 0;
-  private readonly ENERGY_THRESHOLD = 0.008;
+  private readonly BASE_ENERGY_THRESHOLD = 0.008;
+  private energyThreshold = 0.008;
   private readonly ONSET_COOLDOWN = 180;
   private previousEnergy: number = 0;
+  private onsetStrength = 0;
 
   private keyHistory: string[] = [];
   private readonly KEY_HISTORY_SIZE = 5;
-  private lastEmittedKey: string = '';
   private lastEmittedAt: number = 0;
-  private readonly MIN_KEY_EMIT_INTERVAL_MS = 1200;
+  private readonly MIN_KEY_EMIT_INTERVAL_MS = 420;
+  private micSensitivity = 0.5;
 
   public async start(callbacks: AudioEngineCallbacks): Promise<void> {
     if (this.isRunning) return;
@@ -62,7 +70,10 @@ export class SmartAudioEngine {
       this.analyser.smoothingTimeConstant = 0.6;
       
       this.microphone = this.audioContext.createMediaStreamSource(this.stream);
-      this.microphone.connect(this.analyser);
+      this.inputGain = this.audioContext.createGain();
+      this.inputGain.gain.value = 1;
+      this.microphone.connect(this.inputGain);
+      this.inputGain.connect(this.analyser);
       
       this.buffer = new CircularAudioBuffer(this.BUFFER_SECONDS, this.audioContext.sampleRate);
       
@@ -71,12 +82,16 @@ export class SmartAudioEngine {
       this.frameCount = 0;
       this.chromagram = new Array(12).fill(0);
       this.onsetTimes = [];
+      this.bpmHistory = [];
+      this.bpmLockCandidate = null;
+      this.bpmLockHits = 0;
       this.lastBPM = 120;
       this._confidence = 0;
       this.previousEnergy = 0;
+      this.onsetStrength = 0;
       this.keyHistory = [];
-      this.lastEmittedKey = '';
       this.lastEmittedAt = 0;
+      this.applySensitivity();
       
       console.log("[SmartAudioEngine] Starting unified loop...");
       this.detectLoop();
@@ -117,7 +132,10 @@ export class SmartAudioEngine {
     const now = performance.now();
     
     const hasRisingEdge = energy > this.previousEnergy * 1.12;
-    if (energy > this.ENERGY_THRESHOLD && hasRisingEdge) {
+    this.onsetStrength = this.energyThreshold > 1e-6
+      ? Math.max(0, Math.min(1, (energy - this.energyThreshold) / (this.energyThreshold * 3)))
+      : 0;
+    if (energy > this.energyThreshold && hasRisingEdge) {
       const timeSinceLastOnset = now - (this.onsetTimes[this.onsetTimes.length - 1] || 0);
       
       if (timeSinceLastOnset > this.ONSET_COOLDOWN) {
@@ -129,20 +147,22 @@ export class SmartAudioEngine {
         
         if (this.onsetTimes.length >= 4) {
           const { bpm, confidence } = this.calculateBPM();
-          this.lastBPM = bpm;
+          const stabilizedBpm = this.stabilizeBpm(bpm, confidence);
+          const lockedBpm = this.updateBpmLock(stabilizedBpm, confidence);
+          this.lastBPM = lockedBpm;
           this._confidence = confidence;
           
-          const beatPhase = this.getBeatPhase(now, bpm);
+          const beatPhase = this.getBeatPhase(now, lockedBpm);
           
           if (this.callbacks.onBPM) {
-            this.callbacks.onBPM(bpm, beatPhase, confidence);
+            this.callbacks.onBPM(lockedBpm, beatPhase, confidence);
           }
         }
       }
     }
     this.previousEnergy = energy;
     
-    if (rms > this.RMS_THRESHOLD) {
+    if (rms > this.rmsThreshold) {
       this.updateChromagram();
       
       const { key, score } = getKeyFromChromagram(this.chromagram);
@@ -166,12 +186,10 @@ export class SmartAudioEngine {
         const dominantNote = this.getDominantNote();
 
         const nowMs = performance.now();
-        const keyChanged = confirmedKey !== this.lastEmittedKey;
         const emitIntervalPassed = nowMs - this.lastEmittedAt >= this.MIN_KEY_EMIT_INTERVAL_MS;
 
-        if (this.callbacks.onKey && keyChanged && emitIntervalPassed) {
+        if (this.callbacks.onKey && emitIntervalPassed) {
           this.callbacks.onKey(dominantNote, confirmedKey, activeNotes, Math.round(score / 10));
-          this.lastEmittedKey = confirmedKey;
           this.lastEmittedAt = nowMs;
           this.frameCount = 0;
         }
@@ -317,6 +335,50 @@ export class SmartAudioEngine {
     return { bpm: Math.round(bestBpm), confidence };
   }
 
+  private stabilizeBpm(candidateBpm: number, confidence: number): number {
+    const clampedCandidate = Math.min(this.MAX_BPM, Math.max(this.MIN_BPM, Math.round(candidateBpm)));
+
+    this.bpmHistory.push(clampedCandidate);
+    if (this.bpmHistory.length > 16) this.bpmHistory.shift();
+    const sorted = [...this.bpmHistory].sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)] ?? clampedCandidate;
+
+    const deltaToMedian = Math.abs(clampedCandidate - median);
+    const deltaToLast = Math.abs(clampedCandidate - this.lastBPM);
+    const jumpGuard = confidence < 0.65 ? 8 : 14;
+    let guarded = clampedCandidate;
+
+    if (deltaToLast > jumpGuard && deltaToMedian > jumpGuard) {
+      guarded = this.lastBPM;
+    } else if (deltaToLast > 5) {
+      guarded = this.lastBPM + Math.sign(clampedCandidate - this.lastBPM) * (confidence > 0.55 ? 4 : 2);
+    }
+
+    const alpha = confidence > 0.72 ? 0.34 : confidence > 0.5 ? 0.22 : 0.12;
+    const smoothed = Math.round(this.lastBPM + (guarded - this.lastBPM) * alpha);
+    return Math.min(this.MAX_BPM, Math.max(this.MIN_BPM, smoothed));
+  }
+
+  private updateBpmLock(candidate: number, confidence: number): number {
+    const delta = Math.abs(candidate - this.lastBPM);
+    const requiredHits = delta <= 4 ? 1 : delta <= 8 ? 2 : confidence >= 0.72 ? 3 : 4;
+
+    if (this.bpmLockCandidate === null || Math.abs(this.bpmLockCandidate - candidate) > 2) {
+      this.bpmLockCandidate = candidate;
+      this.bpmLockHits = 1;
+      return this.lastBPM;
+    }
+
+    this.bpmLockHits += 1;
+    if (this.bpmLockHits < requiredHits) {
+      return this.lastBPM;
+    }
+
+    this.bpmLockCandidate = candidate;
+    this.bpmLockHits = 0;
+    return candidate;
+  }
+
   private getBeatPhase(currentTime: number, bpm: number): number {
     if (this.onsetTimes.length < 2) return 0;
     
@@ -349,5 +411,31 @@ export class SmartAudioEngine {
 
   public isActive(): boolean {
     return this.isRunning;
+  }
+
+  public setSensitivity(value: number): void {
+    this.micSensitivity = Math.min(Math.max(value, 0), 1);
+    this.applySensitivity();
+  }
+
+  public getSpectralScaleFeatures(nowMs = performance.now()): SpectralScaleFeatures {
+    return buildSpectralScaleFeatures({
+      ts: nowMs,
+      bpmLocked: this.lastBPM || 120,
+      bpmHistory: this.bpmHistory.slice(-16),
+      chroma12: this.chromagram,
+      onsetStrength: this.onsetStrength,
+      onsetTimesMs: this.onsetTimes.slice(-32),
+    });
+  }
+
+  private applySensitivity(): void {
+    const s = this.micSensitivity;
+    const thresholdScale = 1.35 - s * 1.0; // 1.35..0.35
+    this.rmsThreshold = this.BASE_RMS_THRESHOLD * thresholdScale;
+    this.energyThreshold = this.BASE_ENERGY_THRESHOLD * thresholdScale;
+    if (this.inputGain && this.audioContext) {
+      this.inputGain.gain.setTargetAtTime(0.8 + s * 1.6, this.audioContext.currentTime, 0.05);
+    }
   }
 }

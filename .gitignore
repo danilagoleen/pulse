@@ -25,3 +25,9 @@ dist-ssr
 
 # Generated from the locked official MediaPipe package
 /public/mediapipe-hands/
+
+# Local experimental/analysis data (not part of the distributable source)
+/data/datasets/
+/data/cache/
+/data/processed/
+/data/manifests/

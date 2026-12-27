@@ -45,6 +45,7 @@ export class ScaleLearner {
   private readonly MAX_HISTORY = 140; // Keep longer phrase context
   private readonly WINDOW_MS = 20000; // 20 second phrase window
   private currentHypothesis: ScaleHypothesis | null = null;
+  private rankedHypotheses: ScaleHypothesis[] = [];
   
   addNote(noteName: string) {
     const semitone = NOTE_NAMES.indexOf(noteName);
@@ -153,6 +154,7 @@ export class ScaleLearner {
     // Sort by confidence
     hypotheses.sort((a, b) => b.confidence - a.confidence);
     
+    this.rankedHypotheses = hypotheses.slice(0, 6);
     this.currentHypothesis = hypotheses[0] || null;
     return this.currentHypothesis;
   }
@@ -203,6 +205,15 @@ export class ScaleLearner {
   reset() {
     this.noteHistory = [];
     this.currentHypothesis = null;
+    this.rankedHypotheses = [];
+  }
+
+  getTopCandidates(limit = 3): { name: string; confidence: number }[] {
+    const max = Math.max(1, limit);
+    return this.rankedHypotheses.slice(0, max).map((h) => ({
+      name: h.scale.name,
+      confidence: h.confidence,
+    }));
   }
   
   // Get learning status

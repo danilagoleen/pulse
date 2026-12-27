@@ -11,7 +11,7 @@ export type ArpPattern =
   | 'ordered'
   | 'chord';
 
-type ArpStepCallback = (midiNote: number, gateMs: number, morph: number) => void;
+type ArpStepCallback = (midiNote: number, gateMs: number) => void;
 
 export class Arpeggiator {
   private loop?: Tone.Loop;
@@ -22,7 +22,6 @@ export class Arpeggiator {
   private bpm = 120;
   private smoothedBpm = 120;
   private baseNote: number | null = null;
-  private morph = 0;
   private rate: '8n' | '16n' | '32n' = '16n';
   private stepCallback?: ArpStepCallback;
 
@@ -32,6 +31,9 @@ export class Arpeggiator {
   private randomOnceOrder: number[] = [];
   private randomOnceCursor = 0;
   private pulseNote: number | null = null;
+  private gateRatio = 0.62;
+  private swing = 0.5;
+  private stepCounter = 0;
 
   async initialize() {
     if (this._isReady) return;
@@ -85,8 +87,6 @@ export class Arpeggiator {
 
   setDiffusion(intensity: number) {
     const t = Math.min(Math.max(intensity, 0), 1);
-    this.morph = t;
-
     const nextRate: '8n' | '16n' | '32n' = t < 0.33 ? '8n' : t < 0.66 ? '16n' : '32n';
     if (nextRate !== this.rate) {
       this.rate = nextRate;
@@ -94,6 +94,13 @@ export class Arpeggiator {
         this.loop.interval = nextRate;
       }
     }
+  }
+
+  setGroove(gateRatio: number, swing: number) {
+    this.gateRatio = Math.min(Math.max(gateRatio, 0.2), 0.95);
+    this.swing = Math.min(Math.max(swing, 0.5), 0.75);
+    Tone.Transport.swing = Math.max(0, (this.swing - 0.5) * 2);
+    Tone.Transport.swingSubdivision = this.rate;
   }
 
   async start() {
@@ -112,9 +119,12 @@ export class Arpeggiator {
 
       const midiNote = this.pulseNote ?? pool[this.nextIndex(pool.length)];
       const stepMs = this.getStepDurationMs();
-      const gateMs = Math.max(28, stepMs * (0.9 - this.morph * 0.5));
+      const isSwingStep = this.stepCounter % 2 === 1;
+      const swingGateBoost = isSwingStep ? (this.swing - 0.5) * 0.28 : 0;
+      const gateMs = Math.max(24, stepMs * Math.min(0.98, this.gateRatio + swingGateBoost));
+      this.stepCounter += 1;
 
-      this.stepCallback(midiNote, gateMs, this.morph);
+      this.stepCallback(midiNote, gateMs);
       void time;
     }, this.rate).start(0);
   }
@@ -122,6 +132,7 @@ export class Arpeggiator {
   stop() {
     this.loop?.dispose();
     this.loop = undefined;
+    this.stepCounter = 0;
   }
 
   isReadyCheck(): boolean {

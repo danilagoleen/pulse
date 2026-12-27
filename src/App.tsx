@@ -1,6 +1,4 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { Header } from "./components/Header";
-import { UnifiedWheel } from "./components/UnifiedWheel";
 import { invoke } from "@tauri-apps/api/core";
 import { SynthEngine } from "./audio/SynthEngine";
 import { Arpeggiator } from "./audio/Arpeggiator";
@@ -8,10 +6,99 @@ import { ExternalMidiLayer, MidiOutputInfo } from "./audio/ExternalMidiLayer";
 import { SmartAudioEngine } from "./audio/SmartAudioEngine";
 import { KeyDetector } from "./audio/KeyDetector";
 import { HandTracker, GestureState } from "./vision/HandTracker";
-import { quantizeToScale, CAMELOT_WHEEL, SCALE_COLORS, midiToNoteName, predictNextKey, refineToMinimal, CAMELOT_TO_SCALE, CAMELOT_TO_KEY } from "./music/theory";
+import { quantizeToNamedScale, getMidiScaleNotesForKeyAndScale, midiToNoteName, predictNextKey, CAMELOT_TO_SCALE, CAMELOT_TO_KEY, getNoteSemitone } from "./music/theory";
 import { detectGenre } from "./music/GenreDetector";
-import { scaleLearner } from "./music/ScaleLearner";
-import { Camera, Square, MousePointer2 } from "lucide-react";
+import { ScaleInferenceWindowed } from "./music/ScaleInferenceWindowed";
+import { JepaScaleResolver } from "./music/JepaScaleResolver";
+import {
+  DEFAULT_SCALE_COMMIT_POLICY,
+  getKeyCommitRequirements,
+  shouldCommitJepaTopCandidate,
+} from "./music/ScaleCommitPolicy";
+import { DEFAULT_BPM_LOCK_POLICY, nextLockedBpm } from "./music/BpmLockPolicy";
+import {
+  decideJepaRequest,
+  DEFAULT_JEPA_ARBITRATION_CONFIG,
+} from "./music/JepaArbitrationPolicy";
+import {
+  telemetryAudioLayer,
+  telemetryBpmLock,
+  telemetryJepa,
+  telemetryKeyDetect,
+  telemetryScaleCommit,
+  telemetryScaleTop3,
+} from "./music/PulseTelemetry";
+import {
+  buildBpmLockTelemetryEvent,
+  buildKeyDetectTelemetryEvent,
+  buildScaleTop3TelemetryEvent,
+} from "./music/SpectralTelemetry";
+import { PreferenceProfile, logExplicitFeedback, logImplicitFeedback } from "./music/PersonalizationFeedback";
+import { buildFeedbackEvent } from "./music/feedbackEvents";
+import { readPersonalizationEnabled, setPersonalizationEnabledStorage } from "./music/personalizationSettings";
+import { DevPanelView } from "./views/DevPanelView";
+import { PerformanceView } from "./views/PerformanceView";
+import { appendTeletypeEntryWithPolicy, TeletypeEntry, TeletypeTag } from "./utils/teletypeLog";
+import { usePulseUiStore } from "./state/pulseUiStore";
+
+const PERSONALIZATION_PROFILE_PATH = "/data/processed/engram_preference_profile.json";
+const FEEDBACK_USER_ID_KEY = "pulse.user_id";
+const FEEDBACK_EVENT_CONFIDENCE_DIVISOR = 12;
+const ENGRAM_REBUILD_DEBOUNCE_MS = 2500;
+const PERFORMANCE_VARIANT_STORAGE_KEY = "pulse.performance.variant";
+
+const readPreferenceProfile = async (): Promise<PreferenceProfile | null> => {
+  try {
+    const res = await fetch(PERSONALIZATION_PROFILE_PATH, { cache: "no-store" });
+    if (!res.ok) return null;
+    return (await res.json()) as PreferenceProfile;
+  } catch {
+    return null;
+  }
+};
+
+interface EngramRebuildResult {
+  profile_path: string;
+  stats_path: string;
+  profile_json: string;
+}
+
+interface SpectralTelemetryPersistResult {
+  path: string;
+}
+
+interface PipelineStepResult {
+  step: string;
+  status_code: number;
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+  report_path?: string | null;
+}
+
+interface JepaDashboardSnapshot {
+  project_root: string;
+  training_manifest_stats_preview?: string | null;
+  scale_ab_offline_preview?: string | null;
+  quality_gate_preview?: string | null;
+  spectral_events_count: number;
+  last_spectral_event_preview?: string | null;
+}
+
+const readOrCreateFeedbackUserId = (): string => {
+  try {
+    const existing = localStorage.getItem(FEEDBACK_USER_ID_KEY);
+    if (existing && existing.length > 0) return existing;
+    const created = `user-${Math.random().toString(36).slice(2, 10)}`;
+    localStorage.setItem(FEEDBACK_USER_ID_KEY, created);
+    return created;
+  } catch {
+    return "user-local";
+  }
+};
+
+const createFeedbackSessionId = (): string =>
+  `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
 const parseCamelot = (key: string): { num: number; mode: 'A' | 'B' } | null => {
   const match = key.match(/^(\d{1,2})(A|B)$/);
@@ -28,48 +115,15 @@ const normalizeCamelotKey = (raw: string): string | null => {
   return parseCamelot(normalized) ? normalized : null;
 };
 
-const getScaleFamily = (scaleName: string): 'major' | 'minor' | 'other' => {
-  const n = scaleName.toLowerCase();
-  if (n.includes('major') || n.includes('ionian') || n.includes('lydian') || n.includes('mixolydian')) {
-    return 'major';
-  }
-  if (n.includes('minor') || n.includes('aeolian') || n.includes('dorian') || n.includes('phrygian') || n.includes('locrian')) {
-    return 'minor';
-  }
-  return 'other';
-};
-
-const isBroadUnstableScale = (scaleName: string): boolean => {
-  const n = scaleName.toLowerCase();
-  return n.includes('chromatic') || n.includes('whole tone') || n.includes('diminished');
-};
-
-const isExoticScale = (scaleName: string): boolean => {
-  const n = scaleName.toLowerCase();
-  const common = ['ionian', 'major', 'dorian', 'phrygian', 'lydian', 'mixolydian', 'aeolian', 'minor', 'locrian'];
-  return !common.some((name) => n.includes(name));
-};
-
-const isScaleCompatibleWithKey = (scaleName: string, camelotKey: string): boolean => {
-  const keyFamily = camelotKey.endsWith('B') ? 'major' : 'minor';
-  const scaleFamily = getScaleFamily(scaleName);
-  if (scaleFamily === 'other') return true;
-  return keyFamily === scaleFamily;
-};
-
-const NOTE_SEMITONE: Record<string, number> = {
-  C: 0, 'C#': 1, D: 2, 'D#': 3, E: 4, F: 5, 'F#': 6, G: 7, 'G#': 8, A: 9, 'A#': 10, B: 11,
-};
-
-const hasMinorThirdEvidence = (notes: string[], camelotKey: string): boolean => {
-  const rootName = CAMELOT_TO_KEY[camelotKey];
-  if (!rootName || NOTE_SEMITONE[rootName] === undefined) return false;
-  const root = NOTE_SEMITONE[rootName];
-  const minorThird = (root + 3) % 12;
-  const majorThird = (root + 4) % 12;
-  const noteSemitones = new Set(notes.map((n) => NOTE_SEMITONE[n]).filter((n) => n !== undefined));
-  return noteSemitones.has(minorThird) && !noteSemitones.has(majorThird);
-};
+const CAMELOT_KEYS = Object.keys(CAMELOT_TO_KEY).sort((a, b) => {
+  const pa = parseCamelot(a);
+  const pb = parseCamelot(b);
+  if (!pa || !pb) return a.localeCompare(b);
+  if (pa.num !== pb.num) return pa.num - pb.num;
+  // Show major first, then minor
+  if (pa.mode === pb.mode) return 0;
+  return pa.mode === 'B' ? -1 : 1;
+});
 
 const mapGenreToInternalPresetIndex = (genre: string): number => {
   const g = genre.toLowerCase();
@@ -79,6 +133,11 @@ const mapGenreToInternalPresetIndex = (genre: string): number => {
   if (g.includes('jazz') || g.includes('fusion')) return 4; // Digital FM-ish
   if (g.includes('avant') || g.includes('experimental')) return 5; // Dark Drone
   return 0; // Theremin Classic
+};
+
+const isGenericFallbackScale = (name: string): boolean => {
+  const n = name.toLowerCase();
+  return n.includes("spanish") || n.includes("chromatic") || n.includes("ionian") || n.includes("major");
 };
 
 function App() {
@@ -114,7 +173,10 @@ function App() {
     rightHand: null,
   });
   const [selectedCamelotKey, setSelectedCamelotKey] = useState('8B');
+  const [keyMode, setKeyMode] = useState<'auto' | 'manual'>('auto');
   const [selectedScaleName, setSelectedScaleName] = useState('Ionian (Major)');
+  const [scaleMode, setScaleMode] = useState<'auto' | 'manual'>('auto');
+  const [scaleCandidates, setScaleCandidates] = useState<Array<{ name: string; confidence: number }>>([]);
   const [currentNote, setCurrentNote] = useState<number | null>(null);
   const [currentNoteName, setCurrentNoteName] = useState<string | null>(null);
   const [currentFilter, setCurrentFilter] = useState<number>(0.5);
@@ -140,12 +202,31 @@ function App() {
   const [internalPresetNames, setInternalPresetNames] = useState<string[]>([]);
   const [internalPresetIndex, setInternalPresetIndex] = useState(0);
   const [autoInternalPresetEnabled, setAutoInternalPresetEnabled] = useState(true);
+  const [adsrDebug, setAdsrDebug] = useState({ attack: 0, decay: 0, sustain: 0, release: 0 });
+  const [arpGrooveDebug, setArpGrooveDebug] = useState({ gate: 0.62, swing: 0.5 });
+  const [micSensitivity, setMicSensitivity] = useState(0.5);
+  const [jepaStatus, setJepaStatus] = useState<'off' | 'active' | 'error'>('off');
+  const [personalizationEnabled, setPersonalizationEnabled] = useState<boolean>(readPersonalizationEnabled);
+  const [preferenceProfile, setPreferenceProfile] = useState<PreferenceProfile | null>(null);
+  const uiStore = usePulseUiStore();
+  const [teletypeEntries, setTeletypeEntries] = useState<TeletypeEntry[]>([]);
+  const [performanceVariant, setPerformanceVariant] = useState<"v2" | "v3">(() => {
+    try {
+      const raw = localStorage.getItem(PERFORMANCE_VARIANT_STORAGE_KEY);
+      return raw === "v2" ? "v2" : "v3";
+    } catch {
+      return "v3";
+    }
+  });
+  const [pipelineBusyStep, setPipelineBusyStep] = useState<string | null>(null);
+  const [pipelineLastResult, setPipelineLastResult] = useState<PipelineStepResult | null>(null);
+  const [jepaSnapshot, setJepaSnapshot] = useState<JepaDashboardSnapshot | null>(null);
   
   // Scale stability - only update when scale actually changes
   const lastScaleRef = useRef<string>('');
 
   void detectedNote; void detectionScore; void bpmConfidence; void gestureState;
-  void currentNote; void currentNoteName; void currentFilter; void playMode;
+  void currentNote; void currentFilter; void playMode;
   void pendingKey; void beatQuantization; void beatSyncEnabled;
   
   const [simY, setSimY] = useState(0.5);
@@ -167,6 +248,7 @@ function App() {
   const isBPMTrackingRef = useRef(false);
   const currentBPMRef = useRef(120);
   const smoothedBpmRef = useRef(120);
+  const lockedBpmRef = useRef<number | null>(120);
   const pendingKeyRef = useRef<string | null>(null);
   const scaleCandidateRef = useRef<string | null>(null);
   const scaleCandidateHitsRef = useRef(0);
@@ -177,9 +259,158 @@ function App() {
   const playModeRef = useRef<'legato' | 'arpeggio' | 'normal'>('normal');
   const beatQuantizationRef = useRef<'off' | 'quarter' | 'eighth' | 'sixteenth'>('off');
   const selectedCamelotRef = useRef(selectedCamelotKey);
+  const keyModeRef = useRef<'auto' | 'manual'>(keyMode);
   const selectedScaleRef = useRef(selectedScaleName);
+  const scaleModeRef = useRef<'auto' | 'manual'>(scaleMode);
+  const scaleInferenceRef = useRef<ScaleInferenceWindowed | null>(null);
+  const jepaResolverRef = useRef<JepaScaleResolver | null>(null);
+  const jepaRequestInFlightRef = useRef(false);
+  const jepaLastRequestAtRef = useRef<number | null>(null);
+  const lastJepaDecisionRef = useRef<string>("");
+  const teletypeCounterRef = useRef(0);
+  const lastLoggedBpmRef = useRef<number | null>(null);
+  const lastTopScaleRef = useRef<string>("");
+  const lastLoggedKeyRef = useRef<string | null>(null);
+  const lastAudioLayerRef = useRef<'internal' | 'external' | null>(null);
+  const detectedGenreRef = useRef<string | null>(detectedGenre);
+  const feedbackSessionStartedAtRef = useRef<number | null>(null);
+  const feedbackSessionIdRef = useRef<string>(createFeedbackSessionId());
+  const feedbackUserIdRef = useRef<string>(readOrCreateFeedbackUserId());
+  const feedbackRebuildTimerRef = useRef<number | null>(null);
 
   const canUseExternalMidi = audioLayerMode === 'external' && externalMidiRef.current?.isReady();
+
+  const pushTeletype = useCallback((tag: TeletypeTag, message: string) => {
+    const entry: TeletypeEntry = {
+      id: ++teletypeCounterRef.current,
+      at: Date.now(),
+      tag,
+      message,
+    };
+    setTeletypeEntries((prev) =>
+      appendTeletypeEntryWithPolicy(prev, entry, {
+        dedupeWindowMs: 1000,
+        rateWindowMs: 1200,
+        maxPerRateWindow: 3,
+      }).entries,
+    );
+  }, []);
+
+  const appendFeedbackEvent = useCallback(async (event: ReturnType<typeof buildFeedbackEvent>) => {
+    const eventJson = JSON.stringify(event);
+    await invoke<string>("append_feedback_event", { eventJson });
+  }, []);
+
+  const appendSpectralTelemetryEvent = useCallback(async (eventJson: string) => {
+    await invoke<SpectralTelemetryPersistResult>("append_spectral_telemetry", { eventJson });
+  }, []);
+
+  const runEngramRebuild = useCallback(async () => {
+    try {
+      const result = await invoke<EngramRebuildResult>("rebuild_engram_profile");
+      if (personalizationEnabled) {
+        try {
+          const parsed = JSON.parse(result.profile_json) as PreferenceProfile;
+          setPreferenceProfile(parsed);
+        } catch {
+          const profile = await readPreferenceProfile();
+          setPreferenceProfile(profile);
+        }
+      }
+      pushTeletype("ENGRAM_REBUILD_OK", `profile rebuilt (${result.profile_path})`);
+    } catch (error) {
+      pushTeletype("ENGRAM_REBUILD_ERR", "rebuild failed");
+      console.error("[Feedback] rebuild failed", error);
+    }
+  }, [personalizationEnabled, pushTeletype]);
+
+  const refreshJepaSnapshot = useCallback(async () => {
+    try {
+      const snap = await invoke<JepaDashboardSnapshot>("get_jepa_dashboard_snapshot");
+      setJepaSnapshot(snap);
+      pushTeletype("JEPA_SNAPSHOT", `spectral_events=${snap.spectral_events_count}`);
+    } catch (error) {
+      pushTeletype("PIPELINE_ERR", "snapshot failed");
+      console.error("[JEPA] snapshot failed", error);
+    }
+  }, [pushTeletype]);
+
+  const runPipelineStep = useCallback(async (
+    step: "jepa_prepare" | "jepa_verify" | "jepa_engram_build" | "bench_scale_ab_offline" | "quality_gate",
+  ) => {
+    setPipelineBusyStep(step);
+    try {
+      const result = await invoke<PipelineStepResult>("run_pipeline_step", { step });
+      setPipelineLastResult(result);
+      if (result.ok) {
+        pushTeletype("PIPELINE_OK", `${step} ok`);
+      } else {
+        pushTeletype("PIPELINE_ERR", `${step} code=${result.status_code}`);
+      }
+      await refreshJepaSnapshot();
+    } catch (error) {
+      pushTeletype("PIPELINE_ERR", `${step} failed`);
+      console.error(`[Pipeline] ${step} failed`, error);
+    } finally {
+      setPipelineBusyStep(null);
+    }
+  }, [pushTeletype, refreshJepaSnapshot]);
+
+  const scheduleEngramRebuild = useCallback(() => {
+    if (feedbackRebuildTimerRef.current !== null) {
+      window.clearTimeout(feedbackRebuildTimerRef.current);
+    }
+    feedbackRebuildTimerRef.current = window.setTimeout(() => {
+      feedbackRebuildTimerRef.current = null;
+      void runEngramRebuild();
+    }, ENGRAM_REBUILD_DEBOUNCE_MS);
+  }, [runEngramRebuild]);
+
+  const handleFeedbackAction = useCallback(
+    async (action: "like" | "dislike" | "skip") => {
+      const topDetectedScale = scaleCandidates[0]?.name ?? null;
+      const confidence =
+        detectionScore <= 1
+          ? Math.max(0, detectionScore)
+          : Math.min(1, detectionScore / FEEDBACK_EVENT_CONFIDENCE_DIVISOR);
+      const playSec = feedbackSessionStartedAtRef.current
+        ? (Date.now() - feedbackSessionStartedAtRef.current) / 1000
+        : 0;
+      const event = buildFeedbackEvent({
+        userId: feedbackUserIdRef.current,
+        sessionId: feedbackSessionIdRef.current,
+        detectedScale: topDetectedScale,
+        committedScale: selectedScaleRef.current,
+        genre: detectedGenreRef.current,
+        bpm: currentBPMRef.current || null,
+        confidence,
+        playSec,
+        skipFlag: action === "skip",
+        explicitFeedback: action === "skip" ? null : action,
+      });
+
+      try {
+        if (action === "skip") {
+          logImplicitFeedback(event);
+        } else {
+          logExplicitFeedback(event);
+        }
+        await appendFeedbackEvent(event);
+        pushTeletype("FEEDBACK_APPEND_OK", `feedback ${action} saved`);
+        scheduleEngramRebuild();
+      } catch (error) {
+        pushTeletype("FEEDBACK_APPEND_ERR", `feedback ${action} failed`);
+        console.error("[Feedback] append failed", error);
+      }
+    },
+    [appendFeedbackEvent, scaleCandidates, detectionScore, pushTeletype, scheduleEngramRebuild],
+  );
+
+  const handleSetPersonalizationEnabled = useCallback((enabled: boolean) => {
+    setPersonalizationEnabled(enabled);
+    setPersonalizationEnabledStorage(enabled);
+    pushTeletype("JEPA_FALLBACK", enabled ? "personalization enabled" : "personalization disabled");
+  }, [pushTeletype]);
 
   const handleGesture = useCallback((state: GestureState) => {
     setGestureState(state);
@@ -201,24 +432,39 @@ function App() {
         console.log(`[Gesture] Filter hand Y: ${filterY.toFixed(2)} → cutoff`);
       }
       
-      // Notes hand: X = pitch (left=low, right=high), Y = legato/arpeggio
+      // Notes hand: X = pitch (left=low, right=high), Y controls legato<->arp transition
       if (notesHand?.isPinching) {
         const normalizedX = notesHand.x;
         const normalizedY = notesHand.y;
         
-        const scaleNotes = CAMELOT_WHEEL[selectedCamelotKey] || CAMELOT_WHEEL['8B'];
-        const midiNote = quantizeToScale(normalizedX, selectedCamelotKey);
+        const scaleNotes = getMidiScaleNotesForKeyAndScale(selectedCamelotKey, selectedScaleRef.current);
+        const midiNote = quantizeToNamedScale(normalizedX, selectedCamelotKey, selectedScaleRef.current);
         
         console.log(`[Gesture] Scale: ${selectedCamelotKey}, notes: [${scaleNotes.join(',')}], X=${normalizedX.toFixed(2)}→M${midiNote}`);
         
-        const isArpeggioMode = normalizedY > 0.6;
-        const isLegatoMode = normalizedY < 0.4;
+        // Hysteresis around Y thresholds to avoid mode jitter.
+        const prevMode = playModeRef.current;
+        const arpEnter = 0.35;
+        const arpExit = 0.45;
+        const legatoEnter = 0.65;
+        const legatoExit = 0.55;
+
+        const isArpeggioMode =
+          prevMode === 'arpeggio' ? normalizedY < arpExit : normalizedY < arpEnter;
+        const isLegatoMode =
+          prevMode === 'legato' ? normalizedY > legatoExit : normalizedY > legatoEnter;
         const isMidRange = !isArpeggioMode && !isLegatoMode;
         
         const newMode: 'legato' | 'arpeggio' | 'normal' = isLegatoMode ? 'legato' : isArpeggioMode ? 'arpeggio' : 'normal';
         if (playModeRef.current !== newMode) {
           playModeRef.current = newMode;
           setPlayMode(newMode);
+        }
+
+        if (!canUseExternalMidi) {
+          synthRef.current?.setAdsrFromYAxis(normalizedY);
+          const env = synthRef.current?.getCurrentAdsr();
+          if (env) setAdsrDebug(env);
         }
         
         let shouldPlay = false;
@@ -251,30 +497,34 @@ function App() {
           setCurrentNoteName(midiToNoteName(midiNote));
           
           if (isArpeggioMode && arpRef.current) {
-            const arpMorph = Math.min(Math.max((normalizedY - 0.6) / 0.4, 0), 1);
+            // In ARP zone (lower Y), deeper down means shorter ADSR + denser pulse.
+            const arpMorph = Math.min(Math.max((0.4 - normalizedY) / 0.4, 0), 1);
             // Kaoss-like pulse mode: same note, same synth, rhythmic gating by BPM.
             arpRef.current.setPulseNote(midiNote);
             arpRef.current.setBpm(currentBPM || 120);
             arpRef.current.setDiffusion(arpMorph);
-            arpRef.current.setNoteCallback((arpMidi, gateMs, morph) => {
+            const gateRatio = 0.4 + arpMorph * 0.42;
+            const swing = 0.5 + arpMorph * 0.18;
+            arpRef.current.setGroove(gateRatio, swing);
+            setArpGrooveDebug({ gate: gateRatio, swing });
+            arpRef.current.setNoteCallback((arpMidi, gateMs) => {
               if (canUseExternalMidi) {
                 externalMidiRef.current?.trigger(arpMidi, gateMs, 104);
                 return;
               }
               synthRef.current?.start();
-              synthRef.current?.setMorph(0.3 + morph * 0.7);
               synthRef.current?.triggerArpFromMidi(arpMidi, 0.34, gateMs);
             });
             void arpRef.current.start();
           } else if (isLegatoMode || isMidRange) {
             arpRef.current?.setPulseNote(null);
             arpRef.current?.stop();
+            setArpGrooveDebug((prev) => ({ ...prev, gate: 0.62 }));
             if (canUseExternalMidi) {
               externalMidiRef.current?.playLegato(midiNote, isLegatoMode ? 108 : 96);
               return;
             }
             synthRef.current?.start();
-            synthRef.current?.setMorph(isLegatoMode ? 0 : 0.35);
             synthRef.current?.holdNoteFromMidi(midiNote, isLegatoMode ? 0.48 : 0.38);
           }
         }
@@ -306,30 +556,86 @@ function App() {
   }, [selectedCamelotKey]);
 
   useEffect(() => {
+    keyModeRef.current = keyMode;
+  }, [keyMode]);
+
+  useEffect(() => {
     selectedScaleRef.current = selectedScaleName;
   }, [selectedScaleName]);
 
   useEffect(() => {
-    if (!isSmartAudioActive || !detectedKey) return;
-    const normalized = normalizeCamelotKey(detectedKey);
-    if (!normalized || normalized === selectedCamelotRef.current) return;
-    setSelectedCamelotKey(normalized);
-  }, [detectedKey, isSmartAudioActive]);
+    detectedGenreRef.current = detectedGenre;
+  }, [detectedGenre]);
+
+  useEffect(() => {
+    if (!personalizationEnabled) {
+      setPreferenceProfile(null);
+      return;
+    }
+    void readPreferenceProfile().then((profile) => {
+      setPreferenceProfile(profile);
+    });
+  }, [personalizationEnabled]);
+
+  useEffect(() => {
+    scaleModeRef.current = scaleMode;
+  }, [scaleMode]);
+
+  const toggleView = useCallback(() => {
+    uiStore.toggleView();
+  }, [uiStore]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key.toLowerCase() !== "d") return;
+      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement) {
+        return;
+      }
+      event.preventDefault();
+      toggleView();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [toggleView]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PERFORMANCE_VARIANT_STORAGE_KEY, performanceVariant);
+    } catch {
+      // ignore storage errors
+    }
+  }, [performanceVariant]);
 
   useEffect(() => {
     isBPMTrackingRef.current = _isBPMTracking;
   }, [_isBPMTracking]);
 
   useEffect(() => {
+    smartAudioRef.current?.setSensitivity(micSensitivity);
+    keyDetectorRef.current?.setSensitivity(micSensitivity);
+  }, [micSensitivity]);
+
+  useEffect(() => {
     synthRef.current = new SynthEngine();
     setInternalPresetNames(synthRef.current.getPresetNames());
     setInternalPresetIndex(synthRef.current.getCurrentPresetIndex());
+    setAdsrDebug(synthRef.current.getCurrentAdsr());
     arpRef.current = new Arpeggiator();
     externalMidiRef.current = new ExternalMidiLayer();
     trackerRef.current = new HandTracker();
     trackerRef.current.setHandMode(isLeftHandNotes);
     keyDetectorRef.current = new KeyDetector();
+    keyDetectorRef.current.setSensitivity(micSensitivity);
     smartAudioRef.current = new SmartAudioEngine();
+    smartAudioRef.current.setSensitivity(micSensitivity);
+    scaleInferenceRef.current = new ScaleInferenceWindowed();
+    jepaResolverRef.current = new JepaScaleResolver();
+    jepaResolverRef.current.setPersonalizationEnabled(personalizationEnabled);
+    jepaResolverRef.current.setPreferenceProfile(preferenceProfile);
+    setJepaStatus('active');
+    if (personalizationEnabled && preferenceProfile) {
+      pushTeletype("JEPA_FALLBACK", "personalization profile active");
+    }
     setIsReady(true);
 
     return () => {
@@ -339,11 +645,31 @@ function App() {
       synthRef.current?.dispose();
       externalMidiRef.current?.stopAll();
       arpRef.current?.dispose();
+      scaleInferenceRef.current?.reset();
+      jepaResolverRef.current = null;
       if (simIntervalRef.current) {
         clearInterval(simIntervalRef.current);
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!jepaResolverRef.current) return;
+    jepaResolverRef.current.setPersonalizationEnabled(personalizationEnabled);
+    jepaResolverRef.current.setPreferenceProfile(preferenceProfile);
+  }, [personalizationEnabled, preferenceProfile]);
+
+  useEffect(() => {
+    return () => {
+      if (feedbackRebuildTimerRef.current !== null) {
+        window.clearTimeout(feedbackRebuildTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    void refreshJepaSnapshot();
+  }, [refreshJepaSnapshot]);
 
   const refreshMidiOutputs = useCallback(async () => {
     try {
@@ -479,6 +805,17 @@ function App() {
     }
   }, [audioLayerMode]);
 
+  useEffect(() => {
+    if (lastAudioLayerRef.current === null) {
+      lastAudioLayerRef.current = audioLayerMode;
+      return;
+    }
+    if (lastAudioLayerRef.current !== audioLayerMode) {
+      pushTeletype("AUDIO_LAYER", telemetryAudioLayer(audioLayerMode));
+      lastAudioLayerRef.current = audioLayerMode;
+    }
+  }, [audioLayerMode, pushTeletype]);
+
   const ensureExternalLayerReady = useCallback(async (): Promise<boolean> => {
     setAudioLayerMode('external');
     if (!externalMidiRef.current?.isReady()) {
@@ -489,7 +826,7 @@ function App() {
 
   useEffect(() => {
     if (isSmartAudioActive && selectedCamelotKey && !canUseExternalMidi) {
-      const scaleNotes = CAMELOT_WHEEL[selectedCamelotKey];
+      const scaleNotes = getMidiScaleNotesForKeyAndScale(selectedCamelotKey, selectedScaleRef.current);
       if (scaleNotes && scaleNotes.length > 0) {
         const rootNote = scaleNotes[Math.floor(scaleNotes.length / 2)];
         synthRef.current?.start();
@@ -513,7 +850,7 @@ function App() {
       
       if (simPinch) {
         // Pitch: X axis
-        const midiNote = quantizeToScale(noteX, selectedCamelotKey);
+        const midiNote = quantizeToNamedScale(noteX, selectedCamelotKey, selectedScaleRef.current);
         setCurrentNote(midiNote);
         setCurrentNoteName(midiToNoteName(midiNote));
         if (canUseExternalMidi) {
@@ -642,6 +979,17 @@ function App() {
     }
   };
 
+  const playCalibrationNote = (midiNote: number) => {
+    if (canUseExternalMidi) {
+      externalMidiRef.current?.trigger(midiNote, 320, 108);
+      return;
+    }
+    synthRef.current?.start();
+    synthRef.current?.setFrequencyFromMidi(midiNote);
+    synthRef.current?.setVolume(0.5);
+    setTimeout(() => synthRef.current?.stop(), 500);
+  };
+
   const toggleSmartAudio = async () => {
     if (isSmartAudioActive) {
       smartAudioRef.current?.stop();
@@ -655,31 +1003,60 @@ function App() {
       setDetectedKey(null);
       setDetectedNote(null);
       setDetectedNotes([]);
+      setScaleCandidates([]);
       pendingKeyRef.current = null;
       setPendingKey(null);
       scaleCandidateRef.current = null;
       scaleCandidateHitsRef.current = 0;
       keyCandidateRef.current = null;
       keyCandidateHitsRef.current = 0;
+      feedbackSessionStartedAtRef.current = null;
+      lockedBpmRef.current = 120;
     } else {
       setDetectedNote(null);
       setDetectedKey(null);
       setDetectedNotes([]);
       setDetectionScore(0);
       pendingKeyRef.current = null;
+      feedbackSessionStartedAtRef.current = Date.now();
+      feedbackSessionIdRef.current = createFeedbackSessionId();
       
       await smartAudioRef.current?.start({
         onBPM: (bpm, beat, confidence) => {
           beatPhaseRef.current = beat;
-          const target = Math.min(Math.max(bpm, 50), 190);
+          const target = Math.min(Math.max(bpm, DEFAULT_BPM_LOCK_POLICY.minBpm), DEFAULT_BPM_LOCK_POLICY.maxBpm);
           smoothedBpmRef.current = smoothedBpmRef.current + (target - smoothedBpmRef.current) * 0.2;
-          const smoothedBpm = Math.round(smoothedBpmRef.current);
-          setCurrentBPM(smoothedBpm);
-          currentBPMRef.current = smoothedBpm;
+          const observedBpm = smoothedBpmRef.current;
+          const locked = nextLockedBpm(
+            lockedBpmRef.current,
+            observedBpm,
+            confidence,
+            DEFAULT_BPM_LOCK_POLICY,
+          );
+          lockedBpmRef.current = locked;
+          const displayBpm = Math.round(locked);
+          setCurrentBPM(displayBpm);
+          currentBPMRef.current = displayBpm;
           setBeatPhase(beat);
           setBpmConfidence(confidence);
           setIsBPMTracking(true);
           isBPMTrackingRef.current = true;
+          if (confidence >= 0.45) {
+            const rounded = Math.round(displayBpm / 2) * 2;
+            if (lastLoggedBpmRef.current !== rounded) {
+              lastLoggedBpmRef.current = rounded;
+              pushTeletype("BPM_LOCK", telemetryBpmLock(rounded, confidence));
+              void appendSpectralTelemetryEvent(
+                JSON.stringify(
+                  buildBpmLockTelemetryEvent({
+                    bpm: rounded,
+                    beatPhase: beat,
+                    confidence,
+                  }),
+                ),
+              );
+            }
+          }
           
           // Key commit now happens immediately in onKey to keep Active key in sync with Detected key.
         },
@@ -691,117 +1068,181 @@ function App() {
           setDetectedNotes(allNotes);
           setDetectionScore(score);
           setIsListening(true);
-          
-          // Add notes to ScaleLearner history for pattern learning
-          for (const n of allNotes) {
-            scaleLearner.addNote(n);
+          if (lastLoggedKeyRef.current !== normalizedKey) {
+            lastLoggedKeyRef.current = normalizedKey;
+            pushTeletype("KEY_DETECT", telemetryKeyDetect(normalizedKey, note, score));
+            void appendSpectralTelemetryEvent(
+              JSON.stringify(
+                buildKeyDetectTelemetryEvent({
+                  bpm: currentBPMRef.current || null,
+                  beatPhase: beatPhaseRef.current,
+                  key: normalizedKey,
+                  note,
+                  score,
+                  confidence: bpmConfidence,
+                  detectedNotesCount: allNotes.length,
+                }),
+              ),
+            );
           }
-          scaleLearner.learnScale();
           
-          // Learn scale from accumulated note history
-          const currentBest = scaleLearner.getCurrentScale();
-          const learnerStatus = scaleLearner.getStatus();
-          
-          console.log("[ScaleLearner] Status:", learnerStatus);
-          
-          // Use learned scale if confidence is high enough
-          let refinedScaleName = selectedScaleRef.current;
-          if (currentBest.scale && currentBest.confidence > 0.4) {
-            refinedScaleName = currentBest.scale.name;
-            if (refinedScaleName === 'Chromatic' && learnerStatus.uniqueNotes < 10) {
-              // Guard against collapsing into generic chromatic too early.
-              refinedScaleName = selectedScaleRef.current;
+          const now = performance.now();
+          const commitScale = (scaleName: string, reason: string) => {
+            if (scaleName === lastScaleRef.current) return;
+            console.log(`[SmartAudio] Scale COMMIT(${reason}):`, lastScaleRef.current, "→", scaleName);
+            lastScaleRef.current = scaleName;
+            lastScaleCommitAtRef.current = now;
+            setSelectedScaleName(scaleName);
+            pushTeletype("SCALE_COMMIT", telemetryScaleCommit(scaleName, reason));
+            const currentBPM = currentBPMRef.current || 120;
+            const genreResult = detectGenre(currentBPM, scaleName);
+            setDetectedGenre(genreResult.genre);
+            setSuggestedVST(genreResult.suggestedVST);
+          };
+
+          scaleInferenceRef.current?.ingestNotes(allNotes, now);
+          const tonicHint = note ? getNoteSemitone(note) : -1;
+          const inference = scaleInferenceRef.current?.infer(
+            now,
+            currentBPMRef.current || 120,
+            {
+              tonicHint: tonicHint >= 0 ? tonicHint : null,
+              camelotKey: normalizedKey,
+            },
+          );
+          if (inference) {
+            setScaleCandidates(inference.top3);
+            const top3Label = inference.top3
+              .slice(0, 3)
+              .map((c) => `${c.name} ${(c.confidence * 100).toFixed(0)}%`)
+              .join(" | ");
+            if (top3Label && top3Label !== lastTopScaleRef.current) {
+              lastTopScaleRef.current = top3Label;
+              pushTeletype("SCALE_TOP3", telemetryScaleTop3(top3Label));
+              void appendSpectralTelemetryEvent(
+                JSON.stringify(
+                  buildScaleTop3TelemetryEvent({
+                    bpm: currentBPMRef.current || null,
+                    beatPhase: beatPhaseRef.current,
+                    confidence: bpmConfidence,
+                    topScales: inference.top3.map((c) => `${c.name}:${c.confidence.toFixed(3)}`),
+                  }),
+                ),
+              );
             }
-            console.log("[ScaleLearner] LEARNED scale:", refinedScaleName, "confidence:", currentBest.confidence.toFixed(2));
-          } else if (allNotes.length > 0) {
-            // Fallback to simple refine
-            const semitones = allNotes.map(n => ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'].indexOf(n)).filter(i => i >= 0);
-            if (semitones.length > 0) {
-              const refined = refineToMinimal(semitones);
-              refinedScaleName = refined.name;
-              if (refinedScaleName === 'Chromatic' && learnerStatus.uniqueNotes < 10) {
-                refinedScaleName = selectedScaleRef.current;
+          }
+
+          if (scaleModeRef.current === 'auto' && inference) {
+            const deterministicCandidate = inference.commitScale;
+            if (deterministicCandidate && !isGenericFallbackScale(deterministicCandidate)) {
+              commitScale(deterministicCandidate, 'windowed');
+            } else if (
+              inference.top3.length > 0 &&
+              !jepaRequestInFlightRef.current &&
+              jepaResolverRef.current
+            ) {
+              const top1 = inference.top3[0];
+              const top2 = inference.top3[1];
+              const genericTop = Boolean(top1 && isGenericFallbackScale(top1.name));
+              const decision = decideJepaRequest(
+                {
+                  top1Confidence: top1 ? top1.confidence : null,
+                  top2Confidence: top2 ? top2.confidence : null,
+                  genericTop,
+                  deterministicCandidate,
+                  nowMs: now,
+                  lastRequestAtMs: jepaLastRequestAtRef.current,
+                },
+                DEFAULT_JEPA_ARBITRATION_CONFIG,
+              );
+              const shouldAskJepa = decision.shouldRequest;
+
+              if (shouldAskJepa) {
+                jepaLastRequestAtRef.current = now;
+                pushTeletype(
+                  "JEPA_FALLBACK",
+                  telemetryJepa("request", decision.reason, top1?.name, top2?.name),
+                );
+                jepaRequestInFlightRef.current = true;
+                void jepaResolverRef.current
+                  .rerankTopCandidates(
+                    inference.top3,
+                    allNotes,
+                    currentBPMRef.current || 120,
+                    normalizedKey,
+                    undefined,
+                    smartAudioRef.current?.getSpectralScaleFeatures() ?? null,
+                    {
+                      genre: detectedGenreRef.current,
+                      bpm: currentBPMRef.current || 120,
+                    },
+                  )
+                  .then((ranked) => {
+                    if (!ranked || ranked.length === 0) return;
+                    setScaleCandidates(ranked.slice(0, 3));
+                    const best = ranked[0];
+                    const second = ranked[1];
+                    const margin = second ? best.confidence - second.confidence : best.confidence;
+                    if (
+                      scaleModeRef.current === 'auto'
+                      && shouldCommitJepaTopCandidate(best.confidence, margin, DEFAULT_SCALE_COMMIT_POLICY)
+                    ) {
+                      commitScale(best.name, 'jepa');
+                    }
+                  })
+                  .catch(() => {
+                    setJepaStatus('error');
+                    pushTeletype("JEPA_FALLBACK", telemetryJepa("error", "resolver_error"));
+                  })
+                  .finally(() => {
+                    jepaRequestInFlightRef.current = false;
+                  });
+              } else {
+                const label = `skip:${decision.reason}`;
+                if (lastJepaDecisionRef.current !== label) {
+                  lastJepaDecisionRef.current = label;
+                  pushTeletype("JEPA_FALLBACK", telemetryJepa("skip", decision.reason));
+                }
               }
             }
           }
 
-          if (isExoticScale(refinedScaleName) && learnerStatus.uniqueNotes < 6) {
-            refinedScaleName = CAMELOT_TO_SCALE[selectedCamelotRef.current] || selectedScaleRef.current;
-          }
-          if (refinedScaleName === 'Spanish' && learnerStatus.uniqueNotes < 9) {
-            refinedScaleName = CAMELOT_TO_SCALE[selectedCamelotRef.current] || selectedScaleRef.current;
-          }
-
-          const keyIsMinor = normalizedKey.endsWith('A');
-          const refinedFamily = getScaleFamily(refinedScaleName);
-          const minorThirdEvidence = hasMinorThirdEvidence(allNotes, normalizedKey);
-          if (keyIsMinor && refinedFamily === 'major' && (minorThirdEvidence || currentBest.confidence < 0.72)) {
-            refinedScaleName = 'Aeolian (Natural Minor)';
+          if (scaleModeRef.current === 'manual') {
+            const currentBPM = currentBPMRef.current || 120;
+            const genreResult = detectGenre(currentBPM, selectedScaleRef.current);
+            setDetectedGenre(genreResult.genre);
+            setSuggestedVST(genreResult.suggestedVST);
           }
 
-          if (!keyIsMinor && refinedFamily === 'minor' && currentBest.confidence < 0.72) {
-            refinedScaleName = 'Ionian (Major)';
-          }
-          
-          const now = performance.now();
-          const scoreHigh = score >= 8;
-
-          if (refinedScaleName !== lastScaleRef.current) {
-            if (scaleCandidateRef.current === refinedScaleName) {
-              scaleCandidateHitsRef.current += 1;
+          if (keyModeRef.current === 'auto' && normalizedKey !== selectedCamelotRef.current) {
+            if (keyCandidateRef.current === normalizedKey) {
+              keyCandidateHitsRef.current += 1;
             } else {
-              scaleCandidateRef.current = refinedScaleName;
-              scaleCandidateHitsRef.current = 1;
+              keyCandidateRef.current = normalizedKey;
+              keyCandidateHitsRef.current = 1;
             }
 
-            const broadScale = isBroadUnstableScale(refinedScaleName);
-            const exoticScale = isExoticScale(refinedScaleName);
-            const spanishScale = refinedScaleName === 'Spanish';
-            const requiredScaleHits = broadScale ? 7 : spanishScale ? 8 : exoticScale ? 6 : 4;
-            const requiredScaleHoldMs = broadScale ? 3400 : spanishScale ? 5200 : exoticScale ? 4200 : 2400;
-            const enoughScaleEvidence = scaleCandidateHitsRef.current >= requiredScaleHits;
-            const scaleHoldPassed = now - lastScaleCommitAtRef.current >= requiredScaleHoldMs;
-            const keyCompatible = isScaleCompatibleWithKey(refinedScaleName, selectedCamelotRef.current);
-            const strongOverride = scoreHigh && scaleCandidateHitsRef.current >= requiredScaleHits + 2 && keyCompatible;
+            const { requiredHits: requiredKeyHits, requiredHoldMs: requiredKeyHoldMs } = getKeyCommitRequirements(
+              score,
+              DEFAULT_SCALE_COMMIT_POLICY,
+            );
+            const enoughKeyEvidence = keyCandidateHitsRef.current >= requiredKeyHits;
+            const keyHoldPassed = now - lastKeyCommitAtRef.current >= requiredKeyHoldMs;
 
-            if ((enoughScaleEvidence && scaleHoldPassed && keyCompatible) || strongOverride) {
-              console.log("[SmartAudio] Scale COMMIT:", lastScaleRef.current, "→", refinedScaleName);
-              lastScaleRef.current = refinedScaleName;
-              lastScaleCommitAtRef.current = now;
-              scaleCandidateRef.current = null;
-              scaleCandidateHitsRef.current = 0;
-              setSelectedScaleName(refinedScaleName);
-
-              const currentBPM = currentBPMRef.current || 120;
-              const genreResult = detectGenre(currentBPM, refinedScaleName);
-              setDetectedGenre(genreResult.genre);
-              setSuggestedVST(genreResult.suggestedVST);
-              console.log("[SmartAudio] Genre detected:", genreResult.genre, "→ VST:", genreResult.suggestedVST);
-            }
-          } else {
-            scaleCandidateRef.current = null;
-            scaleCandidateHitsRef.current = 0;
-          }
-
-          if (normalizedKey !== selectedCamelotRef.current) {
-            const prevKey = selectedCamelotRef.current;
-            setSelectedCamelotKey(normalizedKey);
-            if (prevKey !== normalizedKey) {
-              setSelectedScaleName((prev) => {
+            if (enoughKeyEvidence && keyHoldPassed) {
+              setSelectedCamelotKey(normalizedKey);
+              if (scaleModeRef.current === 'auto' && !lastScaleRef.current) {
                 const mapped = CAMELOT_TO_SCALE[normalizedKey];
-                if (!mapped) return prev;
-                if (!isScaleCompatibleWithKey(prev, normalizedKey) || isExoticScale(prev)) return mapped;
-                return prev;
-              });
+                if (mapped) {
+                  setSelectedScaleName(mapped);
+                  lastScaleRef.current = mapped;
+                }
+              }
+              lastKeyCommitAtRef.current = now;
+              keyCandidateRef.current = null;
+              keyCandidateHitsRef.current = 0;
             }
-            lastKeyCommitAtRef.current = now;
-            pendingKeyRef.current = null;
-            setPendingKey(null);
-            keyCandidateRef.current = null;
-            keyCandidateHitsRef.current = 0;
           } else {
-            pendingKeyRef.current = null;
-            setPendingKey(null);
             keyCandidateRef.current = null;
             keyCandidateHitsRef.current = 0;
           }
@@ -816,7 +1257,6 @@ function App() {
 
   const handleCamelotChange = (key: string) => {
     setSelectedCamelotKey(key);
-    setSelectedScaleName(CAMELOT_TO_SCALE[key] || selectedScaleName);
   };
 
   const handleLaunchSurge = async () => {
@@ -865,423 +1305,177 @@ function App() {
     }
   };
 
+  const handleToggleView = useCallback(() => {
+    if (isTracking) {
+      void stopTracking();
+    }
+    if (isSimulating) {
+      stopSimulation();
+    }
+    uiStore.toggleView();
+  }, [isTracking, isSimulating, uiStore, stopSimulation]);
+
+  if (uiStore.activeView === "performance") {
+    return (
+      <PerformanceView
+        videoRef={videoRef}
+        canvasRef={canvasRef}
+        isReady={isReady}
+        isTracking={isTracking}
+        isSmartAudioActive={isSmartAudioActive}
+        selectedCamelotKey={selectedCamelotKey}
+        selectedScaleName={selectedScaleName}
+        keyMode={keyMode}
+        scaleMode={scaleMode}
+        currentBPM={currentBPM}
+        beatPhase={beatPhase}
+        predictedKey={predictedKey}
+        currentNoteName={currentNoteName}
+        performanceVariant={performanceVariant}
+        onStartTracking={() => {
+          setIsSimulating(false);
+          void startTracking();
+        }}
+        onStopTracking={() => {
+          void stopTracking();
+        }}
+        onToggleSmartAudio={() => {
+          void toggleSmartAudio();
+        }}
+        onTogglePerformanceVariant={() => {
+          setPerformanceVariant((prev) => (prev === "v3" ? "v2" : "v3"));
+        }}
+        onToggleView={handleToggleView}
+      />
+    );
+  }
+
   return (
-    <div 
-      className="min-h-screen text-white transition-colors duration-300"
-      style={{ 
-        backgroundColor: '#000',
-        borderLeft: `4px solid ${SCALE_COLORS[selectedCamelotKey] || '#45B7D1'}`
+    <DevPanelView
+      videoRef={videoRef}
+      canvasRef={canvasRef}
+      isReady={isReady}
+      isTracking={isTracking}
+      isSimulating={isSimulating}
+      isSmartAudioActive={isSmartAudioActive}
+      selectedCamelotKey={selectedCamelotKey}
+      selectedScaleName={selectedScaleName}
+      predictedKey={predictedKey}
+      currentBPM={currentBPM}
+      beatPhase={beatPhase}
+      isLeftHandNotes={isLeftHandNotes}
+      detectedKey={detectedKey}
+      scaleMode={scaleMode}
+      keyMode={keyMode}
+      scaleCandidates={scaleCandidates}
+      detectedGenre={detectedGenre}
+      suggestedVST={suggestedVST}
+      adsrDebug={adsrDebug}
+      arpGrooveDebug={arpGrooveDebug}
+      jepaStatus={jepaStatus}
+      personalizationEnabled={personalizationEnabled}
+      preferenceProfileEventCount={preferenceProfile?.event_count ?? 0}
+      micSensitivity={micSensitivity}
+      synthStatus={synthStatus}
+      synthStatusError={synthStatusError}
+      midiLayerError={midiLayerError}
+      vstRackError={vstRackError}
+      detectedNotes={detectedNotes}
+      CAMELOT_KEYS={CAMELOT_KEYS}
+      midiOutputs={midiOutputs}
+      selectedMidiOutputId={selectedMidiOutputId}
+      audioLayerMode={audioLayerMode}
+      vstRack={vstRack}
+      currentProgram={currentProgram}
+      autoPresetEnabled={autoPresetEnabled}
+      autoSynthEnabled={autoSynthEnabled}
+      autoInternalPresetEnabled={autoInternalPresetEnabled}
+      internalPresetNames={internalPresetNames}
+      internalPresetIndex={internalPresetIndex}
+      simX={simX}
+      simY={simY}
+      simPinch={simPinch}
+      teletypeEntries={teletypeEntries}
+      onToggleView={handleToggleView}
+      onStartTracking={() => {
+        setIsSimulating(false);
+        void startTracking();
       }}
-    >
-      <Header />
-      
-      <main className="flex-1 flex flex-col items-center p-6">
-        <div className="text-center mb-4">
-          <h2 className="text-2xl font-light mb-2">Day 2: Vision + Synthesis</h2>
-          <p className="text-zinc-500 text-sm">MediaPipe Hands → Frequency (Theremin)</p>
-        </div>
-
-        <div className="relative w-[640px] h-[480px] bg-zinc-900 rounded-lg overflow-hidden border border-zinc-800">
-          <video
-            ref={videoRef}
-            className="absolute inset-0 w-full h-full object-cover transform scale-x-[-1]"
-            autoPlay
-            playsInline
-            muted
-          />
-          <canvas
-            ref={canvasRef}
-            width={640}
-            height={480}
-            className="absolute inset-0 w-full h-full"
-          />
-
-          {isSimulating && (
-            <div className="absolute inset-0 bg-gradient-to-b from-cyan-900/30 to-purple-900/30 pointer-events-none" />
-          )}
-
-          {!isTracking && !isSimulating && (
-            <div className="absolute inset-0 flex items-center justify-center bg-black/60">
-              <div className="text-center">
-                <Camera className="w-12 h-12 mx-auto mb-4 text-zinc-500" />
-                <p className="text-zinc-400 text-sm mb-4">Camera not active</p>
-                <div className="flex flex-col gap-3">
-                  <button
-                    onClick={startTracking}
-                    disabled={!isReady}
-                    className="flex items-center gap-2 px-6 py-3 bg-cyan-700 hover:bg-cyan-600 rounded-lg transition-colors disabled:opacity-50"
-                  >
-                    <Camera className="w-4 h-4" />
-                    Start Camera
-                  </button>
-                  <button
-                    onClick={startSimulation}
-                    disabled={!isReady}
-                    className="flex items-center gap-2 px-6 py-3 bg-purple-700 hover:bg-purple-600 rounded-lg transition-colors disabled:opacity-50"
-                  >
-                    <MousePointer2 className="w-4 h-4" />
-                    Simulation Mode
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {(isTracking || isSimulating) && (
-            <button
-              onClick={isTracking ? stopTracking : stopSimulation}
-              className="absolute top-4 right-4 flex items-center gap-2 px-4 py-2 bg-red-900/80 hover:bg-red-800 rounded-lg transition-colors"
-            >
-              <Square className="w-4 h-4" />
-              {isTracking ? "Stop Camera" : "Stop Simulation"}
-            </button>
-          )}
-
-          {isSimulating && (
-            <div className="absolute bottom-4 left-4 right-4 bg-black/60 rounded-lg p-4">
-              <p className="text-xs text-cyan-400 mb-3">🎮 Simulation Controls</p>
-              <div className="space-y-3">
-                <div>
-                  <label className="text-xs text-zinc-400">Pitch (X): {simX.toFixed(2)}</label>
-                  <input
-                    type="range"
-                    min="0"
-                    max="1"
-                    step="0.01"
-                    value={simX}
-                    onChange={(e) => setSimX(parseFloat(e.target.value))}
-                    className="w-full accent-cyan-400"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs text-zinc-400">Filter (Y): {simY.toFixed(2)}</label>
-                  <input
-                    type="range"
-                    min="0"
-                    max="1"
-                    step="0.01"
-                    value={simY}
-                    onChange={(e) => setSimY(parseFloat(e.target.value))}
-                    className="w-full accent-purple-400"
-                  />
-                </div>
-                <div className="flex items-center gap-3">
-                  <button
-                    onClick={() => setSimPinch(!simPinch)}
-                    className={`px-4 py-2 rounded-lg transition-colors ${
-                      simPinch 
-                        ? "bg-green-600 text-white" 
-                        : "bg-zinc-700 text-zinc-400"
-                    }`}
-                  >
-                    {simPinch ? "🔊 ON" : "🔇 OFF"}
-                  </button>
-                  <span className="text-xs text-zinc-500">Click to toggle sound</span>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-
-        <div className="flex items-center gap-8 mt-6">
-          <UnifiedWheel
-            currentCamelot={selectedCamelotKey}
-            selectedScaleName={selectedScaleName}
-            predictedKey={predictedKey}
-            onCamelotChange={handleCamelotChange}
-            size={300}
-            bpm={isSmartAudioActive ? currentBPM : 0}
-            beatPhase={beatPhase}
-            isBeatActive={beatPhase < 0.15}
-          />
-          
-          {/* Calibration Panel - Play Scale Notes Manually */}
-          <div className="flex flex-col gap-2">
-            <div className="text-xs text-zinc-400 text-center">🎵 Calibration - Click to play scale notes</div>
-            <div className="flex gap-1 flex-wrap max-w-[280px] justify-center">
-              {CAMELOT_WHEEL[selectedCamelotKey]?.slice(0, 7).map((midiNote) => (
-                <button
-                  key={midiNote}
-                  onClick={() => {
-                    if (canUseExternalMidi) {
-                      externalMidiRef.current?.trigger(midiNote, 320, 108);
-                    } else {
-                      synthRef.current?.start();
-                      synthRef.current?.setFrequencyFromMidi(midiNote);
-                      synthRef.current?.setVolume(0.5);
-                      setTimeout(() => synthRef.current?.stop(), 500);
-                    }
-                  }}
-                  className="px-2 py-1 text-xs bg-zinc-700 hover:bg-zinc-600 rounded transition-colors"
-                  style={{ borderColor: SCALE_COLORS[selectedCamelotKey] }}
-                >
-                  {midiToNoteName(midiNote)}
-                </button>
-              ))}
-            </div>
-          </div>
-          
-          <div className="flex flex-col gap-4">
-            <div className="flex gap-3">
-              <button
-                onClick={handleTestSound}
-                disabled={!isReady}
-                className="px-4 py-2 bg-zinc-700 hover:bg-zinc-600 rounded-lg transition-colors disabled:opacity-50 text-sm"
-              >
-                🔊 Test
-              </button>
-              
-              <button
-                onClick={toggleSmartAudio}
-                disabled={!isReady}
-                className={`px-6 py-2 rounded-lg font-bold transition-colors disabled:opacity-50 ${
-                  isSmartAudioActive 
-                    ? "bg-red-600 hover:bg-red-500" 
-                    : "bg-green-600 hover:bg-green-500"
-                }`}
-              >
-                {isSmartAudioActive ? "⏹ Stop" : "▶ Smart Audio"}
-              </button>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-zinc-400">Руки:</span>
-              <button
-                onClick={() => setIsLeftHandNotes(!isLeftHandNotes)}
-                className={`px-3 py-1 rounded text-xs transition-colors ${
-                  isLeftHandNotes 
-                    ? "bg-cyan-700 text-white" 
-                    : "bg-purple-700 text-white"
-                }`}
-              >
-                {isLeftHandNotes ? "Лев=Ноты" : "Прав=Ноты"}
-              </button>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-zinc-400">Active key:</span>
-              <span className="text-lg font-bold" style={{ color: SCALE_COLORS[selectedCamelotKey] }}>
-                {selectedCamelotKey} ({CAMELOT_TO_KEY[selectedCamelotKey] || '?'})
-              </span>
-            </div>
-            {detectedKey && (
-              <div className="text-xs text-zinc-500">
-                Detected key: {detectedKey} ({CAMELOT_TO_KEY[detectedKey] || '?'})
-              </div>
-            )}
-            
-            {selectedScaleName && (
-              <div className="text-xs text-cyan-400">
-                Scale: {selectedScaleName}
-              </div>
-            )}
-
-            {detectedGenre && (
-              <div className="text-xs text-purple-400">
-                Genre: {detectedGenre}
-                {suggestedVST.length > 0 && (
-                  <span className="text-zinc-400 ml-1">
-                    → {suggestedVST[0]}
-                  </span>
-                )}
-              </div>
-            )}
-
-            {synthStatus && (
-              <div className="text-xs text-zinc-300 max-w-[260px] space-y-2">
-                <div className="text-zinc-400">
-                  Internal Rack: {internalPresetNames[internalPresetIndex] || 'Theremin Classic'}
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => shiftInternalPreset(-1)}
-                    className="px-2 py-1 bg-zinc-700 hover:bg-zinc-600 rounded text-[11px]"
-                  >
-                    Prev Sound
-                  </button>
-                  <button
-                    onClick={() => shiftInternalPreset(1)}
-                    className="px-2 py-1 bg-zinc-700 hover:bg-zinc-600 rounded text-[11px]"
-                  >
-                    Next Sound
-                  </button>
-                  <button
-                    onClick={() => setAutoInternalPresetEnabled((prev) => !prev)}
-                    className={`px-2 py-1 rounded text-[11px] ${autoInternalPresetEnabled ? 'bg-green-700 text-white' : 'bg-zinc-700 text-zinc-300'}`}
-                  >
-                    {autoInternalPresetEnabled ? 'Auto' : 'Hold'}
-                  </button>
-                </div>
-
-                <div className="text-zinc-400">
-                  Audio Layer:
-                  <button
-                    onClick={() => setAudioLayerMode('internal')}
-                    className={`ml-2 px-2 py-1 rounded text-[11px] ${audioLayerMode === 'internal' ? 'bg-cyan-700 text-white' : 'bg-zinc-700 text-zinc-300'}`}
-                  >
-                    Internal
-                  </button>
-                  <button
-                    onClick={() => setAudioLayerMode('external')}
-                    className={`ml-2 px-2 py-1 rounded text-[11px] ${audioLayerMode === 'external' ? 'bg-cyan-700 text-white' : 'bg-zinc-700 text-zinc-300'}`}
-                  >
-                    External MIDI
-                  </button>
-                </div>
-                {audioLayerMode === 'external' ? (
-                  <>
-                    <div className="text-zinc-400">
-                      VST Rack: {vstRack?.active_name || 'None'}
-                      {vstRack && (
-                        <span className="text-zinc-500 ml-1">
-                          ({vstRack.plugins.length})
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        onClick={() => {
-                          setAudioLayerMode('external');
-                          void selectPrevVst();
-                        }}
-                        disabled={!vstRack || (vstRack.plugins.length ?? 0) < 2}
-                        className="px-2 py-1 bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 rounded text-[11px]"
-                      >
-                        Prev Synth
-                      </button>
-                      <button
-                        onClick={() => {
-                          setAudioLayerMode('external');
-                          void selectNextVst();
-                        }}
-                        disabled={!vstRack || (vstRack.plugins.length ?? 0) < 2}
-                        className="px-2 py-1 bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 rounded text-[11px]"
-                      >
-                        Next Synth
-                      </button>
-                      <button
-                        onClick={() => setAutoSynthEnabled((prev) => !prev)}
-                        className={`px-2 py-1 rounded text-[11px] ${autoSynthEnabled ? 'bg-green-700 text-white' : 'bg-zinc-700 text-zinc-300'}`}
-                      >
-                        {autoSynthEnabled ? 'Auto' : 'Hold'}
-                      </button>
-                      <button
-                        onClick={refreshVstRack}
-                        className="px-2 py-1 bg-zinc-700 hover:bg-zinc-600 rounded text-[11px]"
-                      >
-                        Rescan Rack
-                      </button>
-                    </div>
-
-                    <div className="text-zinc-400">
-                      MIDI Out:
-                      <select
-                        value={selectedMidiOutputId}
-                        onChange={(e) => handleSelectMidiOutput(e.target.value)}
-                        className="ml-2 bg-zinc-800 border border-zinc-700 rounded px-2 py-1 text-[11px]"
-                      >
-                        <option value="">No output</option>
-                        {midiOutputs.map((out) => (
-                          <option key={out.id} value={out.id}>
-                            {out.name}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        onClick={refreshMidiOutputs}
-                        className="ml-2 px-2 py-1 bg-zinc-700 hover:bg-zinc-600 rounded text-[11px]"
-                      >
-                        Rescan MIDI
-                      </button>
-                    </div>
-
-                    <div className="text-zinc-400 flex items-center gap-2">
-                      <span>Program: {currentProgram}</span>
-                      <button
-                        onClick={() => shiftProgram(-1)}
-                        className="px-2 py-1 bg-zinc-700 hover:bg-zinc-600 rounded text-[11px]"
-                      >
-                        Prev
-                      </button>
-                      <button
-                        onClick={() => shiftProgram(1)}
-                        className="px-2 py-1 bg-zinc-700 hover:bg-zinc-600 rounded text-[11px]"
-                      >
-                        Next
-                      </button>
-                      <button
-                        onClick={() => setAutoPresetEnabled((prev) => !prev)}
-                        className={`px-2 py-1 rounded text-[11px] ${autoPresetEnabled ? 'bg-green-700 text-white' : 'bg-zinc-700 text-zinc-300'}`}
-                      >
-                        {autoPresetEnabled ? 'Auto' : 'Hold'}
-                      </button>
-                    </div>
-                  </>
-                ) : (
-                  <div className="text-zinc-500 text-[11px]">
-                    External rack controls hidden in Internal mode.
-                  </div>
-                )}
-
-                <div className="text-zinc-400">
-                  Surge XT: {synthStatus.surge_vst3 ? "VST3" : "no VST3"} / {synthStatus.surge_fx_vst3 ? "FX" : "no FX"} / {synthStatus.surge_app ? "APP" : "no APP"}
-                </div>
-                <div className="text-zinc-500">{synthStatus.message}</div>
-                <div className="flex gap-2">
-                  <button
-                    onClick={refreshSynthStatus}
-                    className="px-2 py-1 bg-zinc-700 hover:bg-zinc-600 rounded text-[11px]"
-                  >
-                    Rescan VST
-                  </button>
-                  <button
-                    onClick={handleOpenPluginFolder}
-                    className="px-2 py-1 bg-zinc-700 hover:bg-zinc-600 rounded text-[11px]"
-                  >
-                    Open VST Folder
-                  </button>
-                  <button
-                    onClick={handleLaunchSurge}
-                    disabled={!synthStatus.surge_app}
-                    className="px-2 py-1 bg-cyan-700 hover:bg-cyan-600 disabled:opacity-50 rounded text-[11px]"
-                  >
-                    Launch Surge
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {synthStatusError && (
-              <div className="text-xs text-red-400 max-w-[260px]">
-                {synthStatusError}
-              </div>
-            )}
-
-            {midiLayerError && (
-              <div className="text-xs text-red-400 max-w-[260px]">
-                {midiLayerError}
-              </div>
-            )}
-
-            {vstRackError && (
-              <div className="text-xs text-red-400 max-w-[260px]">
-                {vstRackError}
-              </div>
-            )}
-
-            <div className="text-xs text-zinc-400 max-w-[200px]">
-              {detectedNotes.length > 0 
-                ? `Notes: ${detectedNotes.slice(-7).join(', ')}`
-                : 'Play notes to detect key'}
-            </div>
-          </div>
-        </div>
-
-        <div className="mt-4 text-center text-zinc-500 text-xs">
-          <p>🎵 Notes: X=pitch, Y↑=legato, Y↓=ARP | 🎚️ Filter: Y=cutoff | ✋ Pinch to play</p>
-        </div>
-      </main>
-    </div>
+      onStopTracking={() => {
+        void stopTracking();
+      }}
+      onStartSimulation={startSimulation}
+      onStopSimulation={stopSimulation}
+      onSetSimX={setSimX}
+      onSetSimY={setSimY}
+      onSetSimPinch={setSimPinch}
+      onTestSound={() => {
+        void handleTestSound();
+      }}
+      onPlayCalibrationNote={playCalibrationNote}
+      onToggleSmartAudio={() => {
+        void toggleSmartAudio();
+      }}
+      onSetIsLeftHandNotes={setIsLeftHandNotes}
+      onSetKeyMode={setKeyMode}
+      onSetSelectedCamelotKey={setSelectedCamelotKey}
+      onSetScaleMode={setScaleMode}
+      onSetSelectedScaleName={setSelectedScaleName}
+      onSetMicSensitivity={setMicSensitivity}
+      onSetPersonalizationEnabled={handleSetPersonalizationEnabled}
+      onLikeScale={() => {
+        void handleFeedbackAction("like");
+      }}
+      onDislikeScale={() => {
+        void handleFeedbackAction("dislike");
+      }}
+      onSkipSession={() => {
+        void handleFeedbackAction("skip");
+      }}
+      onRebuildEngramNow={() => {
+        void runEngramRebuild();
+      }}
+      onShiftInternalPreset={shiftInternalPreset}
+      onSetAutoInternalPresetEnabled={setAutoInternalPresetEnabled}
+      onSetAudioLayerMode={setAudioLayerMode}
+      onSelectPrevVst={() => {
+        setAudioLayerMode("external");
+        void selectPrevVst();
+      }}
+      onSelectNextVst={() => {
+        setAudioLayerMode("external");
+        void selectNextVst();
+      }}
+      onSetAutoSynthEnabled={setAutoSynthEnabled}
+      onRefreshVstRack={() => {
+        void refreshVstRack();
+      }}
+      onHandleSelectMidiOutput={handleSelectMidiOutput}
+      onRefreshMidiOutputs={() => {
+        void refreshMidiOutputs();
+      }}
+      onShiftProgram={shiftProgram}
+      onSetAutoPresetEnabled={setAutoPresetEnabled}
+      onRefreshSynthStatus={() => {
+        void refreshSynthStatus();
+      }}
+      onHandleOpenPluginFolder={() => {
+        void handleOpenPluginFolder();
+      }}
+      onHandleLaunchSurge={() => {
+        void handleLaunchSurge();
+      }}
+      onHandleCamelotChange={handleCamelotChange}
+      pipelineBusyStep={pipelineBusyStep}
+      pipelineLastResult={pipelineLastResult}
+      jepaSnapshot={jepaSnapshot}
+      onRunPipelineStep={(step) => {
+        void runPipelineStep(step);
+      }}
+      onRefreshJepaSnapshot={() => {
+        void refreshJepaSnapshot();
+      }}
+    />
   );
 }
 

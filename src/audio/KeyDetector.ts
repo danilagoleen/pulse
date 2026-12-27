@@ -14,7 +14,8 @@ export class KeyDetector {
   private readonly STABLE_FRAMES = 2;
   private readonly MIN_FREQ = 60;
   private readonly MAX_FREQ = 2000;
-  private readonly RMS_THRESHOLD = 0.01;
+  private readonly BASE_RMS_THRESHOLD = 0.01;
+  private rmsThreshold = 0.01;
   private readonly CHROMA_SMOOTHING = 0.9;
   private readonly BUFFER_SECONDS = 10;
 
@@ -82,7 +83,7 @@ export class KeyDetector {
 
     const rms = this.calculateRMS(timeData);
     
-    if (rms > this.RMS_THRESHOLD) {
+    if (rms > this.rmsThreshold) {
       this.updateChromagram();
       
       const { key, score } = getKeyFromChromagram(this.chromagram);
@@ -180,5 +181,11 @@ export class KeyDetector {
       sum += buffer[i] * buffer[i];
     }
     return Math.sqrt(sum / buffer.length);
+  }
+
+  public setSensitivity(value: number): void {
+    const s = Math.min(Math.max(value, 0), 1);
+    const thresholdScale = 1.35 - s * 1.0;
+    this.rmsThreshold = this.BASE_RMS_THRESHOLD * thresholdScale;
   }
 }

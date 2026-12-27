@@ -12,7 +12,8 @@ export class BPMDetector {
   private lastBPM: number = 120;
   private confidence: number = 0;
 
-  private readonly ENERGY_THRESHOLD = 0.02;
+  private readonly BASE_ENERGY_THRESHOLD = 0.02;
+  private energyThreshold = 0.02;
   private readonly ONSET_COOLDOWN = 100;
 
   public async start(onBeat: (bpm: number, beat: number, confidence: number) => void): Promise<void> {
@@ -71,7 +72,7 @@ export class BPMDetector {
     const energy = this.calculateEnergy(buffer);
     const now = performance.now();
     
-    if (energy > this.ENERGY_THRESHOLD) {
+    if (energy > this.energyThreshold) {
       const timeSinceLastOnset = now - (this.onsetTimes[this.onsetTimes.length - 1] || 0);
       
       if (timeSinceLastOnset > this.ONSET_COOLDOWN) {
@@ -153,5 +154,11 @@ export class BPMDetector {
 
   public getConfidence(): number {
     return this.confidence;
+  }
+
+  public setSensitivity(value: number): void {
+    const s = Math.min(Math.max(value, 0), 1);
+    const thresholdScale = 1.35 - s * 1.0;
+    this.energyThreshold = this.BASE_ENERGY_THRESHOLD * thresholdScale;
   }
 }

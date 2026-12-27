@@ -1,5 +1,6 @@
 // Music Theory with Tonal.js integration
 import { Scale, Note } from 'tonal';
+import { getScaleDef } from './scales_db';
 
 // Camelot Wheel Notes (A = Minor, B = Major) - 3 OCTAVES
 // FIX: 8B = C Major = C3(48) to G5(83), 21 notes
@@ -185,6 +186,46 @@ export function quantizeToScale(normalizedValue: number, scaleKey: string = '8B'
   const clamped = Math.min(Math.max(normalizedValue, 0), 1);
   const index = Math.floor(clamped * (scale.length - 1));
   return scale[index];
+}
+
+export function getMidiScaleNotesForKeyAndScale(
+  camelotKey: string,
+  scaleName: string,
+  minMidi = 48,
+  maxMidi = 83,
+): number[] {
+  const keyName = CAMELOT_TO_KEY[camelotKey] || 'C';
+  const rootSemitone = NOTE_NAMES.indexOf(keyName);
+  if (rootSemitone < 0) {
+    return CAMELOT_WHEEL[camelotKey] || CAMELOT_WHEEL['8B'];
+  }
+
+  const scaleDef = getScaleDef(scaleName);
+  const intervals = [...scaleDef.intervals].sort((a, b) => a - b);
+  const notes: number[] = [];
+
+  for (let octave = 2; octave <= 6; octave += 1) {
+    const rootMidi = 12 * (octave + 1) + rootSemitone;
+    for (const interval of intervals) {
+      const midi = rootMidi + interval;
+      if (midi >= minMidi && midi <= maxMidi) notes.push(midi);
+    }
+  }
+
+  const unique = [...new Set(notes)].sort((a, b) => a - b);
+  if (unique.length > 0) return unique;
+  return CAMELOT_WHEEL[camelotKey] || CAMELOT_WHEEL['8B'];
+}
+
+export function quantizeToNamedScale(
+  normalizedValue: number,
+  camelotKey: string,
+  scaleName: string,
+): number {
+  const scale = getMidiScaleNotesForKeyAndScale(camelotKey, scaleName);
+  const clamped = Math.min(Math.max(normalizedValue, 0), 1);
+  const index = Math.floor(clamped * Math.max(scale.length - 1, 0));
+  return scale[Math.min(scale.length - 1, Math.max(0, index))];
 }
 
 export function getScaleFromKey(key: string): number[] {
