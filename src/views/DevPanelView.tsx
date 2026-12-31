@@ -59,7 +59,7 @@ interface DevPanelViewProps {
   CAMELOT_KEYS: string[];
   midiOutputs: MidiOutputInfo[];
   selectedMidiOutputId: string;
-  audioLayerMode: "internal" | "external";
+  audioLayerMode: "internal" | "external" | "surge" | "dexed";
   vstRack: VstRackInfo | null;
   currentProgram: number;
   autoPresetEnabled: boolean;
@@ -95,7 +95,7 @@ interface DevPanelViewProps {
   onRebuildEngramNow: () => void;
   onShiftInternalPreset: (delta: number) => void;
   onSetAutoInternalPresetEnabled: (value: boolean) => void;
-  onSetAudioLayerMode: (mode: "internal" | "external") => void;
+  onSetAudioLayerMode: (mode: "internal" | "external" | "surge" | "dexed") => void;
   onSelectPrevVst: () => void;
   onSelectNextVst: () => void;
   onSetAutoSynthEnabled: (value: boolean) => void;
@@ -684,6 +684,7 @@ export function DevPanelView({
                   >
                     External MIDI
                   </button>
+                  <button onClick={()=>onSetAudioLayerMode("surge")} className={`ml-2 rounded px-2 py-1 text-[11px] ${audioLayerMode==="surge"?"bg-cyan-700 text-white":"bg-zinc-700 text-zinc-300"}`}>Surge XT</button><button onClick={()=>onSetAudioLayerMode("dexed")} className={`ml-2 rounded px-2 py-1 text-[11px] ${audioLayerMode==="dexed"?"bg-cyan-700 text-white":"bg-zinc-700 text-zinc-300"}`}>Dexed</button>
                 </div>
 
                 {canUseExternalMidi ? (

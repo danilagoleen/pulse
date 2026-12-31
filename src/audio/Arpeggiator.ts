@@ -1,4 +1,4 @@
-import * as Tone from 'tone';
+import { clampManualBpm } from "../music/BpmLockPolicy";
 
 export type ArpPattern =
   | 'up'
@@ -11,18 +11,21 @@ export type ArpPattern =
   | 'ordered'
   | 'chord';
 
-type ArpStepCallback = (midiNote: number, gateMs: number) => void;
+export type ArpRate = '4n'|'8n'|'16n'|'32n';
+type ArpStepCallback = (midiNote: number, gateMs: number, intervalMs: number) => void;
 
 export class Arpeggiator {
-  private loop?: Tone.Loop;
+  private timer:ReturnType<typeof setTimeout>|undefined;
+  private running=false;
+  private nextAt=0;
+  private lastGap=0;
   private _isReady = false;
   private notes: number[] = [];
   private notePool: number[] = [];
   private pattern: ArpPattern = 'up';
   private bpm = 120;
-  private smoothedBpm = 120;
   private baseNote: number | null = null;
-  private rate: '8n' | '16n' | '32n' = '16n';
+  private rate: ArpRate = '16n';
   private stepCallback?: ArpStepCallback;
 
   private cursor = 0;
@@ -35,15 +38,7 @@ export class Arpeggiator {
   private swing = 0.5;
   private stepCounter = 0;
 
-  async initialize() {
-    if (this._isReady) return;
-
-    await Tone.start();
-    Tone.Transport.bpm.value = this.bpm;
-    this.smoothedBpm = this.bpm;
-    this._isReady = true;
-    console.log('[Arpeggiator] Scheduler initialized');
-  }
+  async initialize() {this._isReady=true;}
 
   setNotes(notes: number[]) {
     this.notes = [...notes].sort((a, b) => a - b);
@@ -58,24 +53,33 @@ export class Arpeggiator {
   }
 
   setPattern(p: ArpPattern) {
+    if(this.pattern===p)return;
     this.pattern = p;
     this.resetCursor();
   }
 
   setPulseNote(note: number | null) {
+    if((this.pulseNote===null)!==(note===null))this.resetCursor();
     this.pulseNote = note;
+  }
+
+  /** Update only when the selected pitch group changes, not on every camera frame. */
+  setPerformancePool(notes:number[]) {
+    const next=[...new Set(notes)].sort((a,b)=>a-b);
+    if(next.length===this.notePool.length&&next.every((n,i)=>n===this.notePool[i]))return;
+    this.notes=next;this.notePool=next;this.resetCursor();
+  }
+
+  setRate(rate:ArpRate) {
+    if(this.rate===rate)return;
+    this.rate=rate;this.reschedule();
   }
 
   setNoteCallback(callback: ArpStepCallback) {
     this.stepCallback = callback;
   }
 
-  setBpm(bpm: number) {
-    const clamped = Math.min(Math.max(bpm, 50), 190);
-    this.bpm = clamped;
-    this.smoothedBpm = this.smoothedBpm + (clamped - this.smoothedBpm) * 0.18;
-    Tone.Transport.bpm.rampTo(this.smoothedBpm, 0.25);
-  }
+  setBpm(bpm:number,_immediate=false){const next=clampManualBpm(bpm);if(next===this.bpm)return;this.bpm=next;this.reschedule();}
 
   setFilterCutoff(_cutoff: number) {
     // Kept for API compatibility with previous versions.
@@ -88,52 +92,26 @@ export class Arpeggiator {
   setDiffusion(intensity: number) {
     const t = Math.min(Math.max(intensity, 0), 1);
     const nextRate: '8n' | '16n' | '32n' = t < 0.33 ? '8n' : t < 0.66 ? '16n' : '32n';
-    if (nextRate !== this.rate) {
-      this.rate = nextRate;
-      if (this.loop) {
-        this.loop.interval = nextRate;
-      }
-    }
+    this.setRate(nextRate);
   }
 
   setGroove(gateRatio: number, swing: number) {
     this.gateRatio = Math.min(Math.max(gateRatio, 0.2), 0.95);
     this.swing = Math.min(Math.max(swing, 0.5), 0.75);
-    Tone.Transport.swing = Math.max(0, (this.swing - 0.5) * 2);
-    Tone.Transport.swingSubdivision = this.rate;
+
   }
 
-  async start() {
-    if (!this._isReady) {
-      await this.initialize();
-    }
-    if (this.loop) return;
-
-    if (Tone.Transport.state !== 'started') {
-      Tone.Transport.start();
-    }
-
-    this.loop = new Tone.Loop((time) => {
-      const pool = this.notePool.length > 0 ? this.notePool : this.notes;
-      if ((pool.length === 0 && this.pulseNote == null) || !this.stepCallback) return;
-
-      const midiNote = this.pulseNote ?? pool[this.nextIndex(pool.length)];
-      const stepMs = this.getStepDurationMs();
-      const isSwingStep = this.stepCounter % 2 === 1;
-      const swingGateBoost = isSwingStep ? (this.swing - 0.5) * 0.28 : 0;
-      const gateMs = Math.max(24, stepMs * Math.min(0.98, this.gateRatio + swingGateBoost));
-      this.stepCounter += 1;
-
-      this.stepCallback(midiNote, gateMs);
-      void time;
-    }, this.rate).start(0);
+  // Only one future step is queued. Audio callbacks already deliver notes immediately;
+  // the old Tone worker accumulated BPM automation events at camera-frame rate.
+  async start(){if(this.running)return;this._isReady=true;this.running=true;this.stepCounter=0;this.nextAt=performance.now();this.schedule();}
+  private gap(){return this.getStepDurationMs()*(this.stepCounter%2===0?2*this.swing:2*(1-this.swing));}
+  private schedule(){if(this.timer!==undefined)clearTimeout(this.timer);if(!this.running)return;this.timer=setTimeout(()=>this.tick(),Math.max(0,this.nextAt-performance.now()));}
+  private tick(){this.timer=undefined;if(!this.running)return;const now=performance.now(),gap=this.gap();const pool=this.notePool.length?this.notePool:this.notes;
+    if((pool.length||this.pulseNote!==null)&&this.stepCallback){const midiNote=this.pulseNote??pool[this.nextIndex(pool.length)];const gateMs=Math.max(5,Math.min(gap*.98,this.getStepDurationMs()*this.gateRatio));this.stepCallback(midiNote,gateMs,gap);}
+    if(!this.running)return;this.stepCounter++;this.lastGap=gap;this.nextAt+=gap;if(this.nextAt<=now)this.nextAt=now+gap;this.schedule();
   }
-
-  stop() {
-    this.loop?.dispose();
-    this.loop = undefined;
-    this.stepCounter = 0;
-  }
+  private reschedule(){if(!this.running||!this.lastGap)return;const now=performance.now(),fraction=Math.max(0,Math.min(1,(this.nextAt-now)/this.lastGap));this.lastGap=this.gap();this.nextAt=now+fraction*this.lastGap;this.schedule();}
+  stop(){this.running=false;if(this.timer!==undefined)clearTimeout(this.timer);this.timer=undefined;this.stepCounter=0;this.lastGap=0;}
 
   isReadyCheck(): boolean {
     return this._isReady;
@@ -178,7 +156,7 @@ export class Arpeggiator {
   private resetCursor() {
     this.cursor = 0;
     this.direction = 1;
-    this.randomWalkIndex = 0;
+    this.randomWalkIndex = -1;
     this.randomOnceOrder = [];
     this.randomOnceCursor = 0;
   }
@@ -195,7 +173,7 @@ export class Arpeggiator {
     }
 
     if (this.pattern === 'randomWalk') {
-      if (this.randomWalkIndex <= 0) {
+      if (this.randomWalkIndex < 0) {
         this.randomWalkIndex = Math.floor(Math.random() * length);
       } else {
         const step = Math.random() < 0.5 ? -1 : 1;
@@ -238,11 +216,16 @@ export class Arpeggiator {
 
     if (this.pattern === 'downUp') {
       const idx = length - 1 - this.cursor;
-      this.cursor = (this.cursor + 1) % length;
+      this.advanceBounce(length);
       return idx;
     }
 
     const idx = this.cursor;
+    this.advanceBounce(length);
+    return idx;
+  }
+
+  private advanceBounce(length:number) {
     this.cursor += this.direction;
 
     if (this.cursor >= length) {
@@ -253,11 +236,11 @@ export class Arpeggiator {
       this.direction = 1;
     }
 
-    return idx;
   }
 
   private getStepDurationMs(): number {
-    const beatMs = 60000 / Math.max(this.smoothedBpm, 1);
+    const beatMs = 60000 / Math.max(this.bpm, 1);
+    if (this.rate === '4n') return beatMs;
     if (this.rate === '8n') return beatMs / 2;
     if (this.rate === '32n') return beatMs / 8;
     return beatMs / 4;

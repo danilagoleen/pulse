@@ -98,10 +98,11 @@ export function predictNextKey(current: string, _history: string[] = []): string
 
 // Camelot to musical key mapping
 export const CAMELOT_TO_KEY: Record<string, string> = {
-  '1A': 'A', '2A': 'B', '3A': 'C', '4A': 'D', '5A': 'E', '6A': 'F',
-  '7A': 'G', '8A': 'A', '9A': 'B', '10A': 'C', '11A': 'D', '12A': 'E',
-  '1B': 'C', '2B': 'D', '3B': 'E', '4B': 'F', '5B': 'G', '6B': 'A',
-  '7B': 'B', '8B': 'C', '9B': 'D', '10B': 'E', '11B': 'F', '12B': 'G',
+  // Canonical Camelot A/B roots, using enharmonic sharps for the MIDI note table.
+  '1A': 'G#', '2A': 'D#', '3A': 'A#', '4A': 'F', '5A': 'C', '6A': 'G',
+  '7A': 'D', '8A': 'A', '9A': 'E', '10A': 'B', '11A': 'F#', '12A': 'C#',
+  '1B': 'B', '2B': 'F#', '3B': 'C#', '4B': 'G#', '5B': 'D#', '6B': 'A#',
+  '7B': 'F', '8B': 'C', '9B': 'G', '10B': 'D', '11B': 'A', '12B': 'E',
 };
 
 // Mode Wheel - 7 modes

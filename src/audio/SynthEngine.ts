@@ -1,3 +1,7 @@
+import {internalEnvelope, INTERNAL_DEFAULTS, clamp01, type TonePatch, type ToneValues} from "./ToneControls";
+export const DEFAULT_MASTER_OUTPUT = 0.25;
+const MASTER_RAMP_SECONDS = 0.02;
+
 type EngineType = 'subtractive' | 'fmish' | 'noise';
 
 interface PresetConfig {
@@ -39,6 +43,7 @@ const PRESET_DEFAULTS: Omit<PresetConfig, 'id' | 'name' | 'osc1Type' | 'osc2Type
 };
 
 export class SynthEngine {
+  private static readonly impulses=new WeakMap<AudioContext,AudioBuffer>();
   private static readonly PRESETS: PresetConfig[] = [
     {
       id: 'theremin_classic',
@@ -346,6 +351,9 @@ export class SynthEngine {
   private compressor: DynamicsCompressorNode | null = null;
   private vca: GainNode | null = null;
   private masterGain: GainNode | null = null;
+  private userOutputGain: GainNode | null = null;
+  private userOutputLevel = DEFAULT_MASTER_OUTPUT;
+  private userOutputMuted = false;
 
   private readonly minFrequency = 110;
   private readonly maxFrequency = 880;
@@ -357,14 +365,21 @@ export class SynthEngine {
   private envelopeRelease = 1.1;
   private pulseTimer: ReturnType<typeof setTimeout> | null = null;
   private currentPresetIndex = 0;
+  private heldMidi:number|null=null;
+  private envelopeActive=false;
+  private rhythmicMode=false;
+  private activeEnvelopePeak=0;
+  private sustainAt=0;
+  private toneOverrides:TonePatch={};
   private detuneRatio = 1.01;
 
-  constructor() {
+  private disposed=false;
+  constructor(private readonly sharedContext?: AudioContext,private readonly destination?:AudioNode) {
     void this.init();
   }
 
   private async init() {
-    this.audioCtx = new AudioContext();
+    this.audioCtx = this.sharedContext ?? new AudioContext();
 
     this.vca = this.audioCtx.createGain();
     this.vca.gain.value = 0;
@@ -376,6 +391,7 @@ export class SynthEngine {
 
     this.reverb = this.audioCtx.createConvolver();
     await this.createReverbImpulse();
+    if(this.disposed||!this.audioCtx)return;
     this.reverbSendGain = this.audioCtx.createGain();
     this.reverbSendGain.gain.value = 0.15;
 
@@ -398,7 +414,11 @@ export class SynthEngine {
     this.compressor.release.value = 0.2;
 
     this.masterGain = this.audioCtx.createGain();
-    this.masterGain.gain.value = 0.4;
+    this.masterGain.gain.value = SynthEngine.PRESETS[this.currentPresetIndex]?.master ?? 0.4;
+
+    // Independent, final user output fader: preset gain, dry signal and all FX tails pass through it.
+    this.userOutputGain = this.audioCtx.createGain();
+    this.userOutputGain.gain.value = this.userOutputMuted ? 0 : this.userOutputLevel;
 
     this.vca.connect(this.filter);
 
@@ -416,12 +436,15 @@ export class SynthEngine {
     this.delayNode.connect(this.compressor);
 
     this.compressor.connect(this.masterGain);
-    this.masterGain.connect(this.audioCtx.destination);
+    this.masterGain.connect(this.userOutputGain);
+    this.userOutputGain.connect(this.destination??this.audioCtx.destination);
   }
 
   private async createReverbImpulse() {
     if (!this.audioCtx || !this.reverb) return;
 
+    const cached=this.sharedContext?SynthEngine.impulses.get(this.sharedContext):undefined;
+    if(cached){this.reverb.buffer=cached;return;}
     const sampleRate = this.audioCtx.sampleRate;
     const length = sampleRate * 2;
     const impulse = this.audioCtx.createBuffer(2, length, sampleRate);
@@ -434,6 +457,7 @@ export class SynthEngine {
     }
 
     this.reverb.buffer = impulse;
+    if(this.sharedContext)SynthEngine.impulses.set(this.sharedContext,impulse);
   }
 
   private makeDriveCurve(drive: number): Float32Array {
@@ -441,7 +465,7 @@ export class SynthEngine {
     const n = 1024;
     const curve = new Float32Array(n);
     for (let i = 0; i < n; i += 1) {
-      const x = (i * 2) / n - 1;
+      const x = (i * 2) / (n - 1) - 1;
       curve[i] = Math.tanh(amount * x) / Math.tanh(amount);
     }
     return curve;
@@ -556,8 +580,10 @@ export class SynthEngine {
   private applyAttackDecay(target: number) {
     if (!this.audioCtx || !this.vca) return;
 
+    this.envelopeActive=true;
     const now = this.audioCtx.currentTime;
     const safeTarget = Math.min(Math.max(target, 0), 0.7);
+    this.activeEnvelopePeak=safeTarget;this.sustainAt=now+this.envelopeAttack+this.envelopeDecay;
     const sustainTarget = safeTarget * this.envelopeSustain;
 
     this.vca.gain.cancelScheduledValues(now);
@@ -603,19 +629,31 @@ export class SynthEngine {
     this.releaseNote();
   }
 
+  private setRhythmicMode(active:boolean){
+    if(this.rhythmicMode===active)return;this.rhythmicMode=active;
+    const p=SynthEngine.PRESETS[this.currentPresetIndex];if(!p||!this.audioCtx)return;
+    // Fixed-time echoes are not beats. Preserve the voice values, attenuate wet sends during rhythmic playing only.
+    this.delaySendGain?.gain.setTargetAtTime(active?0:p.delaySend,this.audioCtx.currentTime,.025);
+    this.reverbSendGain?.gain.setTargetAtTime(active?p.reverbSend*.2:p.reverbSend,this.audioCtx.currentTime,.025);
+  }
+
   public releaseNote() {
-    if (!this.audioCtx || !this.vca) return;
+    const wasRhythmic=this.rhythmicMode;this.setRhythmicMode(false);
+    if (!this.audioCtx || !this.vca || !this.envelopeActive) return;
+    this.envelopeActive=false;this.heldMidi=null;this.clearPulseTimer();
 
     const now = this.audioCtx.currentTime;
     this.vca.gain.cancelScheduledValues(now);
     this.vca.gain.setValueAtTime(this.vca.gain.value, now);
-    this.vca.gain.linearRampToValueAtTime(0, now + this.envelopeRelease);
+    this.vca.gain.linearRampToValueAtTime(0, now + (wasRhythmic?Math.min(.025,this.envelopeRelease):this.envelopeRelease));
   }
 
   public holdNoteFromMidi(midiNote: number, targetVolume = 0.45) {
     if (!this.audioCtx || !this.isRunning) return;
 
-    this.clearPulseTimer();
+    this.setRhythmicMode(false);this.clearPulseTimer();
+    if(this.heldMidi===midiNote&&this.envelopeActive)return;
+    this.heldMidi=midiNote;
     this.setFrequencyFromMidi(midiNote);
     this.applyAttackDecay(targetVolume);
   }
@@ -623,14 +661,27 @@ export class SynthEngine {
   public triggerArpFromMidi(midiNote: number, targetVolume = 0.4, gateMs = 120) {
     if (!this.audioCtx || !this.isRunning) return;
 
-    this.clearPulseTimer();
+    this.setRhythmicMode(false);this.clearPulseTimer();this.heldMidi=null;
     this.setFrequencyFromMidi(midiNote);
     this.applyAttackDecay(targetVolume);
 
     this.pulseTimer = setTimeout(() => {
       this.releaseNote();
       this.pulseTimer = null;
-    }, Math.max(20, gateMs));
+    }, Math.max(5, gateMs));
+  }
+
+  /** Schedule one clearly articulated ARP pulse in the audio clock; retain the preset ADSR for legato/preview. */
+  public triggerRhythmicPulse(midiNote:number,targetVolume:number,gateMs:number,intervalMs:number){
+    if(!this.audioCtx||!this.vca||!this.isRunning)return;
+    this.clearPulseTimer();this.heldMidi=null;this.setRhythmicMode(true);this.setFrequencyFromMidi(midiNote);
+    const now=this.audioCtx.currentTime,interval=Math.max(.008,intervalMs/1000),gate=Math.max(.002,Math.min(gateMs/1000,interval*.85));
+    const reset=Math.min(.002,gate*.1),attack=Math.min(this.envelopeAttack,gate*.35,.08),decay=Math.min(this.envelopeDecay,gate*.45);
+    const release=Math.min(this.envelopeRelease,.12,Math.max(.001,(interval-gate)*.85));
+    const peak=Math.min(.7,Math.max(0,targetVolume)),sustain=peak*this.envelopeSustain,gain=this.vca.gain;
+    this.envelopeActive=true;this.activeEnvelopePeak=peak;this.sustainAt=now+reset+attack+decay;
+    gain.cancelScheduledValues(now);gain.setValueAtTime(gain.value,now);gain.linearRampToValueAtTime(0,now+reset);gain.linearRampToValueAtTime(peak,now+reset+attack);gain.linearRampToValueAtTime(sustain,this.sustainAt);gain.setValueAtTime(sustain,now+gate);gain.linearRampToValueAtTime(0,now+gate+release);
+    this.pulseTimer=setTimeout(()=>{this.envelopeActive=false;this.pulseTimer=null},(gate+release)*1000);
   }
 
   public setFrequency(normalizedY: number) {
@@ -660,13 +711,44 @@ export class SynthEngine {
     }
   }
 
+  /** User-controlled internal output, independent of the per-note envelope and preset master. */
+  public setMasterOutput(level: number, muted = this.userOutputMuted) {
+    if (Number.isFinite(level)) this.userOutputLevel = Math.min(1, Math.max(0, level));
+    this.userOutputMuted = muted;
+    if (!this.audioCtx || !this.userOutputGain) return;
+    const gain = this.userOutputGain.gain;
+    const now = this.audioCtx.currentTime;
+    const target = muted ? 0 : this.userOutputLevel;
+    // Hold the instantaneous gain while moving the slider; a linear ramp reaches exact zero.
+    if (typeof gain.cancelAndHoldAtTime === 'function') gain.cancelAndHoldAtTime(now);
+    else { const current = gain.value; gain.cancelScheduledValues(now); gain.setValueAtTime(current, now); }
+    gain.linearRampToValueAtTime(target, now + MASTER_RAMP_SECONDS);
+  }
+
   public setVolume(normalizedVolume: number) {
     if (!this.audioCtx || !this.vca) return;
 
+    this.envelopeActive=normalizedVolume>0;
     const volume = Math.min(Math.max(normalizedVolume, 0), 1) * 0.5;
+    this.activeEnvelopePeak=volume;this.sustainAt=this.audioCtx.currentTime;
     this.vca.gain.setTargetAtTime(volume, this.audioCtx.currentTime, 0.02);
   }
 
+  public setToneParameters(patch:TonePatch,values:ToneValues){
+    this.toneOverrides={...this.toneOverrides,...patch};
+    if(Object.keys(patch).some(k=>['attack','decay','sustain','release'].includes(k))){
+      const env=internalEnvelope(values),oldSustain=this.envelopeSustain;
+      this.envelopeAttack=env.attack;this.envelopeDecay=env.decay;this.envelopeSustain=env.sustain;this.envelopeRelease=env.release;
+      if(patch.sustain!==undefined&&Math.abs(oldSustain-env.sustain)>.001&&this.envelopeActive&&!this.rhythmicMode&&this.audioCtx&&this.vca){
+        const now=this.audioCtx.currentTime,gain=this.vca.gain,target=this.activeEnvelopePeak*env.sustain;
+        if(now<this.sustainAt){gain.cancelScheduledValues(this.sustainAt);gain.linearRampToValueAtTime(target,this.sustainAt);}
+        else {gain.cancelScheduledValues(now);gain.setTargetAtTime(target,now,.04);}
+      }
+    }
+    if(patch.gain!==undefined&&this.masterGain&&this.audioCtx)this.masterGain.gain.setTargetAtTime(Math.min(.75,patch.gain),this.audioCtx.currentTime,.04);
+    if(patch.cutoff!==undefined)this.setFilterCutoff(patch.cutoff);
+    if(patch.resonance!==undefined&&this.filter&&this.audioCtx)this.filter.Q.setTargetAtTime(.1+Math.min(.85,patch.resonance)*12,this.audioCtx.currentTime,.04);
+  }
   public setFilterCutoff(value: number) {
     if (this.filter && this.audioCtx) {
       const cutoff = 200 + value * 8000;
@@ -703,12 +785,18 @@ export class SynthEngine {
   }
 
   public dispose() {
+    this.disposed=true;
     this.clearPulseTimer();
     this.stopOscillators();
     if (this.audioCtx) {
-      void this.audioCtx.close();
+      // Track nodes are independent; only the owning app closes a shared context.
+      if(this.sharedContext){for(const node of [this.vca,this.filter,this.saturator,this.compressor,this.reverb,this.reverbSendGain,this.delayNode,this.delayFeedbackGain,this.delaySendGain,this.masterGain,this.userOutputGain])node?.disconnect();}
+      else void this.audioCtx.close();
+      this.audioCtx=null;
     }
   }
+
+  public getToneDefaults(index=this.currentPresetIndex):ToneValues {const p=SynthEngine.PRESETS[index];return {...INTERNAL_DEFAULTS,cutoff:p?clamp01((p.filterHz-200)/8000):INTERNAL_DEFAULTS.cutoff,resonance:p?clamp01((p.filterQ-.1)/12):INTERNAL_DEFAULTS.resonance,gain:p?clamp01(p.master):INTERNAL_DEFAULTS.gain};}
 
   public getPresetNames(): string[] {
     return SynthEngine.PRESETS.map((p) => p.name);
@@ -726,7 +814,7 @@ export class SynthEngine {
     const total = SynthEngine.PRESETS.length;
     if (total === 0) return 0;
     const next = ((index % total) + total) % total;
-    this.currentPresetIndex = next;
+    this.releaseNote();this.currentPresetIndex = next;this.toneOverrides={};
     if (this.isRunning) {
       this.stopOscillators();
       this.createOscillators();
@@ -755,12 +843,12 @@ export class SynthEngine {
 
     if (this.filter) {
       this.filter.frequency.setTargetAtTime(
-        preset.filterHz,
+        this.toneOverrides.cutoff===undefined?preset.filterHz:200+8000*this.toneOverrides.cutoff,
         this.audioCtx?.currentTime ?? 0,
         0.04
       );
       this.filter.Q.setTargetAtTime(
-        preset.filterQ,
+        this.toneOverrides.resonance===undefined?preset.filterQ:.1+Math.min(.85,this.toneOverrides.resonance)*12,
         this.audioCtx?.currentTime ?? 0,
         0.04
       );
@@ -782,7 +870,7 @@ export class SynthEngine {
     }
     if (this.masterGain) {
       this.masterGain.gain.setTargetAtTime(
-        preset.master,
+        this.toneOverrides.gain===undefined?preset.master:Math.min(.75,this.toneOverrides.gain),
         this.audioCtx?.currentTime ?? 0,
         0.08
       );

@@ -152,7 +152,7 @@ export class ExternalMidiLayer {
       if (this.heldNote === midiNote) {
         this.heldNote = null;
       }
-    }, Math.max(20, durationMs));
+    }, Math.max(5, durationMs));
   }
 
   async releaseHeld(): Promise<void> {

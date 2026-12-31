@@ -3612,9 +3612,13 @@ dependencies = [
 
 [[package]]
 name = "tauri-app"
-version = "0.1.1"
+version = "0.15.6"
 dependencies = [
+ "base64 0.22.1",
  "midir",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "serde",
  "serde_json",
  "tauri",

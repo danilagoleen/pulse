@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Pulse",
-  "version": "0.1.1",
-  "identifier": "com.vetka.pulse",
+  "productName": "PULSE",
+  "version": "0.15.6",
+  "identifier": "com.vetka.pulse.sequencetest070",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,8 +13,9 @@
     "windows": [
       {
         "title": "Pulse - Gesture Synthesizer",
-        "width": 1024,
-        "height": 768,
+        "width": 1280,
+        "height": 850,
+        "visible": false,
         "resizable": true,
         "fullscreen": false
       }
@@ -35,6 +36,13 @@
     ],
     "macOS": {
       "entitlements": "entitlements.plist"
+    },
+    "resources": {
+      "../LICENSE": "licenses/LICENSE-MPL-2.0.txt",
+      "../LICENSE-MIT": "licenses/LICENSE-MIT.txt",
+      "../THIRD_PARTY_NOTICES.md": "licenses/THIRD_PARTY_NOTICES.md",
+      "../THIRD_PARTY_LICENSES.txt": "licenses/THIRD_PARTY_LICENSES.txt",
+      "../LICENSE-SCOPE.md": "licenses/LICENSE-SCOPE.md"
     }
   }
 }

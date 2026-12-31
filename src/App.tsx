@@ -1,12 +1,24 @@
-import { useState, useEffect, useRef, useCallback } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { SynthEngine } from "./audio/SynthEngine";
-import { Arpeggiator } from "./audio/Arpeggiator";
+import {AUTO_PARAMS,GlobalAutomationTake,timelinePosition,timelineValue,type AutoParam,type MixerAutomation,type MixerTimeline} from './music/MixerAutomation';
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { invoke,isTauri } from "@tauri-apps/api/core";
+import {listen,emitTo} from "@tauri-apps/api/event";
+import {parseMixerCommand,type MixerCommand,type MixerSnapshot} from "./music/MixerModel";
+import { DEFAULT_MASTER_OUTPUT } from "./audio/SynthEngine";
+import {NativeInternalLayer,nativeInternalPreset,nativeInternalDefaults} from "./audio/NativeInternalLayer";
+import {UndoHistory} from './music/UndoHistory';
+import {newProject,validateProject,projectDirtyFingerprint,readSessionControls,saveSessionControls,type PulseProject} from './music/PulseProject';
+import {planRelativeCycle} from './music/NativeEventPlan';
+import { SurgeLayer,type HostResponse } from "./audio/SurgeLayer";
+import {StereoBus,type StereoReading} from "./audio/StereoBus";
+import {saveToneSettings,INTERNAL_DEFAULTS,DEXED_DEFAULTS,dexedPatch,supportsToneParameter,assignAxis,mapFx,smoothTone, type ToneSettings, type ToneValues,type ToneParameter,type ToneEngine,type AxisAssignment} from "./audio/ToneControls";
+import {StartupTiming, type StartupStage} from "./vision/StartupTiming";
+import { Arpeggiator, type ArpRate } from "./audio/Arpeggiator";
+import {anchoredPool,resolveArpRate,type ArpSettings} from "./audio/ArpControls";
 import { ExternalMidiLayer, MidiOutputInfo } from "./audio/ExternalMidiLayer";
 import { SmartAudioEngine } from "./audio/SmartAudioEngine";
 import { KeyDetector } from "./audio/KeyDetector";
 import { HandTracker, GestureState } from "./vision/HandTracker";
-import { quantizeToNamedScale, getMidiScaleNotesForKeyAndScale, midiToNoteName, predictNextKey, CAMELOT_TO_SCALE, CAMELOT_TO_KEY, getNoteSemitone } from "./music/theory";
+import { getMidiScaleNotesForKeyAndScale, midiToNoteName, predictNextKey, CAMELOT_TO_SCALE, CAMELOT_TO_KEY, getNoteSemitone } from "./music/theory";
 import { detectGenre } from "./music/GenreDetector";
 import { ScaleInferenceWindowed } from "./music/ScaleInferenceWindowed";
 import { JepaScaleResolver } from "./music/JepaScaleResolver";
@@ -15,7 +27,7 @@ import {
   getKeyCommitRequirements,
   shouldCommitJepaTopCandidate,
 } from "./music/ScaleCommitPolicy";
-import { DEFAULT_BPM_LOCK_POLICY, nextLockedBpm } from "./music/BpmLockPolicy";
+import { DEFAULT_BPM_LOCK_POLICY, nextLockedBpm, clampManualBpm } from "./music/BpmLockPolicy";
 import {
   decideJepaRequest,
   DEFAULT_JEPA_ARBITRATION_CONFIG,
@@ -37,7 +49,15 @@ import { PreferenceProfile, logExplicitFeedback, logImplicitFeedback } from "./m
 import { buildFeedbackEvent } from "./music/feedbackEvents";
 import { readPersonalizationEnabled, setPersonalizationEnabledStorage } from "./music/personalizationSettings";
 import { DevPanelView } from "./views/DevPanelView";
-import { PerformanceView } from "./views/PerformanceView";
+import { PerformanceA2 } from "./views/PerformanceA2";
+import {GestureLoop,type GestureSequence,SharedBeatTransport,clampLength,captureRoles,roleGesture,type LoopSnapshot} from "./music/GestureLoop";
+import {initialDeck,saveDeck,readProjectHarmony,readMixerTimeline,idleSnapshot,mixTracks,isAU,type TrackData,type TrackEngine} from "./music/TrackDeck";
+import {parseVoiceCommand,requiresAudioInput,type VoiceSnapshot,type VoiceCommand} from "./music/VoiceCatalog";
+import {type Harmony,type HarmonyState,trackHarmony,compactHarmonyState,contextHarmony,editHarmony,detectedHarmony,setHarmonyScope,toggleHarmonyGroup,followGlobal,setHarmonyKeyApply,harmonySignature,nextHarmonyBoundary} from './music/HarmonyScope';
+import {applyDiagnosticMixer,readDiagnosticMaster,saveDiagnosticMixer} from "./music/DiagnosticMixerSettings";
+import {performanceNotes,quantizePerformanceNote, type NoteRange} from "./music/pitchRange";
+import { readLiveGestureControls } from "./music/liveGestureControls";
+import type { FrameSize } from "./components/HandPlayfield";
 import { appendTeletypeEntryWithPolicy, TeletypeEntry, TeletypeTag } from "./utils/teletypeLog";
 import { usePulseUiStore } from "./state/pulseUiStore";
 
@@ -45,7 +65,7 @@ const PERSONALIZATION_PROFILE_PATH = "/data/processed/engram_preference_profile.
 const FEEDBACK_USER_ID_KEY = "pulse.user_id";
 const FEEDBACK_EVENT_CONFIDENCE_DIVISOR = 12;
 const ENGRAM_REBUILD_DEBOUNCE_MS = 2500;
-const PERFORMANCE_VARIANT_STORAGE_KEY = "pulse.performance.variant";
+const LEGACY_PERFORMANCE_VARIANT_STORAGE_KEY = "pulse.performance.variant.a2";
 
 const readPreferenceProfile = async (): Promise<PreferenceProfile | null> => {
   try {
@@ -140,6 +160,7 @@ const isGenericFallbackScale = (name: string): boolean => {
   return n.includes("spanish") || n.includes("chromatic") || n.includes("ionian") || n.includes("major");
 };
 
+type TrackVoiceRuntime={synth:NativeInternalLayer;surge:SurgeLayer;arp:Arpeggiator;liveTone:ToneValues;mode:'normal'|'legato'|'arpeggio';fxAt:number;hold:boolean;note:number|null;mixKey?:string;starting?:Promise<void>;retryAt?:number;retries?:number};
 function App() {
   interface SynthPluginStatus {
     surge_vst3: boolean;
@@ -155,8 +176,74 @@ function App() {
     active_name: string | null;
   }
 
+  const [resumeControls]=useState(readSessionControls);
+  const [projectName,setProjectName]=useState<string|null>(null);
+  const [projectBaseline,setProjectBaseline]=useState<string|null>(null);
+  const projectBaseRef=useRef<string|null>(null),projectBusyRef=useRef(false),projectActionRef=useRef<(op:string)=>void>(()=>{}),projectResumed=useRef(false);
+  const history=useRef(new UndoHistory()),historySuppressed=useRef(false);
+  const historyCapture=useRef<()=>PulseProject>(()=>{throw Error('History not ready')});
+  const historyBefore=()=>historySuppressed.current?null:historyCapture.current();
+  const historyAfter=(before:PulseProject|null,label:string,key?:string)=>{if(before&&!historySuppressed.current)history.current.record(label,before,historyCapture.current(),key);};
+  const [deck,setDeck]=useState(()=>applyDiagnosticMixer(initialDeck()));
+  const deckRef=useRef(deck);
+  const [harmony,setHarmony]=useState(()=>compactHarmonyState(readProjectHarmony()));
+  const harmonyRef=useRef(harmony);
+  const [,publishHarmonyPhase]=useState(0);
+  const [activeTrack,setActiveTrack]=useState(0);
+  const [mixerHover,setMixerHover]=useState(-1);
+  const mixerConnected=useRef(false);
+  const voiceConnected=useRef(false);
+  const [,publishVoicePending]=useState(0);
+  const voicePending=useRef(new Map<number,{index:number;serial:number;preparing:boolean}>());
+  const voiceSerial=useRef(0);
+  const voicePolling=useRef(false);
+  const voiceBridge=useRef<{key:()=>string;snapshot:()=>VoiceSnapshot;dispatch:(c:VoiceCommand)=>void}|null>(null);
+  const mixerBridge=useRef<{snapshot:()=>MixerSnapshot;dispatch:(c:MixerCommand)=>void}|null>(null);
+  const activeTrackRef=useRef(0);
+  const voicesRef=useRef<TrackVoiceRuntime[]>([]);
+  const stereoBusRef=useRef<StereoBus|null>(null);
+  const nativeMeter=useRef<{clockFrame?:number;transport?:{position:number;cycle:number;length:number;epoch:number;note:number;bpm?:number}[];tracks:(StereoReading|null)[];master:StereoReading|null;render:{steadyGapFrames:number;steadyMisses:number;errors:number;frames:number;gapFrames:number;misses:number;maxRenderMs:number}}|null>(null);
+  const loopsRef=useRef<GestureLoop[]>([]);
+  const nativePlaying=useRef(new Map<number,{epoch:number;firstEpoch:number;signature:string;pattern:GestureSequence;busy:boolean;harmonySignature:string;audibleHarmony:Harmony;sentHarmonies:Map<number,Harmony>;pendingHarmony?:{epoch:number;harmony:Harmony}}>()) ;
+  const nativeEpoch=useRef(0);
+  const recordSeed=useRef(new Map<number,GestureSequence>());
+  const pendingPunch=useRef(new Map<number,number|null>());
+  const recordPreparing=useRef(false);
+  const liveSerial=useRef(0);
+  const liveTakeover=useRef(new Map<number,{misses:number;last:string}>());
+  const [liveTrack,setLiveTrack]=useState<number|null>(null);
+  const nativeStarting=useRef(false);
+  const deckPlayPreparing=useRef(false);
+  const nativeStartingLanes=useRef(new Set<number>());
+  const nativeStartGeneration=useRef(0);
+  const nativeSessionOrigin=useRef<number|null>(null);
+  const [countIn,setCountIn]=useState(false),countInRef=useRef(false);
+  const [countInBeat,setCountInBeat]=useState<number|null>(null),countInTarget=useRef<{start:number;frames:number}|null>(null);
+  const toggleCountIn=()=>{if(nativeStarting.current||nativePlaying.current.size)return;countInRef.current=!countInRef.current;setCountIn(countInRef.current);};
+  const clearCountIn=()=>{countInTarget.current=null;setCountInBeat(null);};
+
+  const nativeTempo=useRef<{frame:number;step:number;bpm:number;pendingUntil:number}|null>(null);
+  const nativeTempoBusy=useRef(false);
+  const nativeHarmonyBusy=useRef(false);
+  const sharedRef=useRef<SharedBeatTransport|null>(null);
+  const [loopSnapshots,setLoopSnapshots]=useState<LoopSnapshot[]>(()=>deck.map(d=>idleSnapshot(d,deck[0].sequence?.length??16)));
+  const loopState=loopSnapshots[activeTrack];
+  const [trackNotes,setTrackNotes]=useState<(number|null)[]>(()=>deck.map(()=>null));
+  const physicalGestureRef=useRef<GestureState>({leftHand:null,rightHand:null});
+  const [trackError,setTrackError]=useState<string|null>(null);
+  const loopRef=useRef<GestureLoop|null>(null);
+  const [toneSettings,setToneSettings]=useState(()=>deck[0].tone);
+  const toneSettingsRef=useRef(toneSettings);
+  const [toneOpen,setToneOpen]=useState(false);
+  const toneOpenRef=useRef(false);
+  const [liveTone,setLiveTone]=useState<ToneValues>(INTERNAL_DEFAULTS);
+  const liveToneRef=useRef<ToneValues>(INTERNAL_DEFAULTS);
+  const fxTimeRef=useRef(0);
+  const previewUntilRef=useRef(0);
   const [isReady, setIsReady] = useState(false);
   const [isTracking, setIsTracking] = useState(false);
+  const [cameraStartup, setCameraStartup] = useState<string|null>(null);
+  const cameraStartingRef = useRef(false);
   const [isSimulating, setIsSimulating] = useState(false);
   const [_isListening, setIsListening] = useState(false);
   const [isSmartAudioActive, setIsSmartAudioActive] = useState(false);
@@ -165,22 +252,28 @@ function App() {
   const [detectedNote, setDetectedNote] = useState<string | null>(null);
   const [detectedNotes, setDetectedNotes] = useState<string[]>([]);
   const [detectionScore, setDetectionScore] = useState<number>(0);
-  const [currentBPM, setCurrentBPM] = useState<number>(0);
+  const [currentBPM, setCurrentBPM] = useState<number>(resumeControls?.tempo.bpm??0);
+  const [tempoMode, setTempoMode] = useState<"auto" | "manual">(resumeControls?.tempo.mode??"auto");
+  const [frameSize, setFrameSize] = useState<FrameSize>({ width: 640, height: 480 });
   const [beatPhase, setBeatPhase] = useState<number>(0);
   const [bpmConfidence, setBpmConfidence] = useState<number>(0);
   const [gestureState, setGestureState] = useState<GestureState>({
     leftHand: null,
     rightHand: null,
   });
-  const [selectedCamelotKey, setSelectedCamelotKey] = useState('8B');
-  const [keyMode, setKeyMode] = useState<'auto' | 'manual'>('auto');
-  const [selectedScaleName, setSelectedScaleName] = useState('Ionian (Major)');
-  const [scaleMode, setScaleMode] = useState<'auto' | 'manual'>('auto');
+  const [selectedCamelotKey, setSelectedCamelotKey] = useState(harmony.global.camelot);
+  const [keyMode, setKeyMode] = useState<'auto' | 'manual'>(resumeControls?.keyMode??'auto');
+  const [selectedScaleName, setSelectedScaleName] = useState(harmony.global.scale);
+  const [scaleMode, setScaleMode] = useState<'auto' | 'manual'>(resumeControls?.scaleMode??'auto');
   const [scaleCandidates, setScaleCandidates] = useState<Array<{ name: string; confidence: number }>>([]);
   const [currentNote, setCurrentNote] = useState<number | null>(null);
   const [currentNoteName, setCurrentNoteName] = useState<string | null>(null);
   const [currentFilter, setCurrentFilter] = useState<number>(0.5);
-  const [isLeftHandNotes, setIsLeftHandNotes] = useState(true);
+  const [initialMaster]=useState(()=>readDiagnosticMaster(DEFAULT_MASTER_OUTPUT));
+  const [masterOutput, setMasterOutput] = useState(initialMaster.level);
+  const [masterMuted, setMasterMuted] = useState(initialMaster.muted);
+  const masterRef=useRef(initialMaster);
+  const [isLeftHandNotes, setIsLeftHandNotes] = useState(resumeControls?.leftNotes??toneSettings.leftNotes);
   const [playMode, setPlayMode] = useState<'legato' | 'arpeggio' | 'normal'>('normal');
   const [beatQuantization] = useState<'off' | 'quarter' | 'eighth' | 'sixteenth'>('off');
   const [pendingKey, setPendingKey] = useState<string | null>(null);
@@ -190,34 +283,44 @@ function App() {
   const [suggestedVST, setSuggestedVST] = useState<string[]>([]);
   const [synthStatus, setSynthStatus] = useState<SynthPluginStatus | null>(null);
   const [synthStatusError, setSynthStatusError] = useState<string | null>(null);
-  const [audioLayerMode, setAudioLayerMode] = useState<'internal' | 'external'>('internal');
+  const [audioLayerMode, setAudioLayerMode] = useState<TrackEngine>(()=>deck[0].engine);
+  const [surgeNames, setSurgeNames] = useState<string[]>([]);
+  const [surgePreset, setSurgePreset] = useState(0);
+  const [surgeBusy, setSurgeBusy] = useState(false);
+  const [surgeError, setSurgeError] = useState<string|null>(null);
+  const surgeRef = useRef<SurgeLayer|null>(null);
+  const surgeModeRef = useRef(false);
+  const switchingEngineRef = useRef(false);
   const [midiOutputs, setMidiOutputs] = useState<MidiOutputInfo[]>([]);
   const [selectedMidiOutputId, setSelectedMidiOutputId] = useState<string>('');
   const [midiLayerError, setMidiLayerError] = useState<string | null>(null);
   const [vstRack, setVstRack] = useState<VstRackInfo | null>(null);
   const [vstRackError, setVstRackError] = useState<string | null>(null);
-  const [autoPresetEnabled, setAutoPresetEnabled] = useState(true);
+  const [autoPresetEnabled, setAutoPresetEnabled] = useState(false);
   const [autoSynthEnabled, setAutoSynthEnabled] = useState(true);
   const [currentProgram, setCurrentProgram] = useState(80);
   const [internalPresetNames, setInternalPresetNames] = useState<string[]>([]);
   const [internalPresetIndex, setInternalPresetIndex] = useState(0);
-  const [autoInternalPresetEnabled, setAutoInternalPresetEnabled] = useState(true);
+  const [autoInternalPresetEnabled, setAutoInternalPresetEnabled] = useState(false);
   const [adsrDebug, setAdsrDebug] = useState({ attack: 0, decay: 0, sustain: 0, release: 0 });
-  const [arpGrooveDebug, setArpGrooveDebug] = useState({ gate: 0.62, swing: 0.5 });
+  const [arpSettings,setArpSettings]=useState(()=>deck[0].arp);
+  const arpSettingsRef=useRef(arpSettings);
+  const [effectiveArpRate,setEffectiveArpRate]=useState<ArpRate>(resolveArpRate(arpSettings,0));
+  const [arpGrooveDebug, setArpGrooveDebug] = useState({ gate: arpSettings.gate, swing: arpSettings.swing });
+  const changeArpSettings=(patch:Partial<ArpSettings>)=>{
+    const next={...arpSettingsRef.current,...patch};arpSettingsRef.current=next;setArpSettings(next);
+    changeTrackData(activeTrackRef.current,{arp:next},true,Object.keys(patch).length===1&&('gate' in patch||'swing' in patch)?activeTrackRef.current+':arp:'+Object.keys(patch)[0]:undefined);if(!saveDeck(deckRef.current))setTrackError('Unable to save ARP settings');
+    if(activeTrackRef.current===0)try{localStorage.setItem('pulse.arp.settings',JSON.stringify(next));}catch{}
+    arpRef.current?.setGroove(next.gate,next.swing);
+    if(next.rate!=='gesture'){arpRef.current?.setRate(next.rate);setEffectiveArpRate(next.rate);}
+    setArpGrooveDebug({gate:next.gate,swing:next.swing});
+  };
   const [micSensitivity, setMicSensitivity] = useState(0.5);
   const [jepaStatus, setJepaStatus] = useState<'off' | 'active' | 'error'>('off');
   const [personalizationEnabled, setPersonalizationEnabled] = useState<boolean>(readPersonalizationEnabled);
   const [preferenceProfile, setPreferenceProfile] = useState<PreferenceProfile | null>(null);
   const uiStore = usePulseUiStore();
   const [teletypeEntries, setTeletypeEntries] = useState<TeletypeEntry[]>([]);
-  const [performanceVariant, setPerformanceVariant] = useState<"v2" | "v3">(() => {
-    try {
-      const raw = localStorage.getItem(PERFORMANCE_VARIANT_STORAGE_KEY);
-      return raw === "v2" ? "v2" : "v3";
-    } catch {
-      return "v3";
-    }
-  });
   const [pipelineBusyStep, setPipelineBusyStep] = useState<string | null>(null);
   const [pipelineLastResult, setPipelineLastResult] = useState<PipelineStepResult | null>(null);
   const [jepaSnapshot, setJepaSnapshot] = useState<JepaDashboardSnapshot | null>(null);
@@ -233,7 +336,7 @@ function App() {
   const [simX, setSimX] = useState(0.5);
   const [simPinch, setSimPinch] = useState(false);
 
-  const synthRef = useRef<SynthEngine | null>(null);
+  const synthRef = useRef<NativeInternalLayer | null>(null);
   const arpRef = useRef<Arpeggiator | null>(null);
   const externalMidiRef = useRef<ExternalMidiLayer | null>(null);
   const trackerRef = useRef<HandTracker | null>(null);
@@ -243,10 +346,13 @@ function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const simIntervalRef = useRef<number | null>(null);
-  const isLeftHandNotesRef = useRef(true);
+  const isLeftHandNotesRef = useRef(resumeControls?.leftNotes??toneSettings.leftNotes);
   const beatPhaseRef = useRef(0);
   const isBPMTrackingRef = useRef(false);
-  const currentBPMRef = useRef(120);
+  const currentBPMRef = useRef(resumeControls?.tempo.bpm??120);
+  const tempoModeRef = useRef<"auto" | "manual">(tempoMode);
+  const manualBpmRef = useRef(resumeControls?.tempo.bpm??120);
+  const canUseExternalMidiRef = useRef(false);
   const smoothedBpmRef = useRef(120);
   const lockedBpmRef = useRef<number | null>(120);
   const pendingKeyRef = useRef<string | null>(null);
@@ -271,14 +377,17 @@ function App() {
   const lastLoggedBpmRef = useRef<number | null>(null);
   const lastTopScaleRef = useRef<string>("");
   const lastLoggedKeyRef = useRef<string | null>(null);
-  const lastAudioLayerRef = useRef<'internal' | 'external' | null>(null);
+  const lastAudioLayerRef = useRef<TrackEngine | null>(null);
   const detectedGenreRef = useRef<string | null>(detectedGenre);
   const feedbackSessionStartedAtRef = useRef<number | null>(null);
   const feedbackSessionIdRef = useRef<string>(createFeedbackSessionId());
   const feedbackUserIdRef = useRef<string>(readOrCreateFeedbackUserId());
   const feedbackRebuildTimerRef = useRef<number | null>(null);
 
+  const canUseSurge = isAU(audioLayerMode);
+  const toneEngine:ToneEngine=audioLayerMode==='dexed'?'dexed':audioLayerMode==='surge'?'surge':'internal';
   const canUseExternalMidi = audioLayerMode === 'external' && externalMidiRef.current?.isReady();
+  useEffect(() => { canUseExternalMidiRef.current = Boolean(canUseExternalMidi); }, [canUseExternalMidi]);
 
   const pushTeletype = useCallback((tag: TeletypeTag, message: string) => {
     const entry: TeletypeEntry = {
@@ -412,135 +521,234 @@ function App() {
     pushTeletype("JEPA_FALLBACK", enabled ? "personalization enabled" : "personalization disabled");
   }, [pushTeletype]);
 
-  const handleGesture = useCallback((state: GestureState) => {
-    setGestureState(state);
-    const isLeft = isLeftHandNotesRef.current;
-
-    if (synthRef.current) {
-      const notesHand = isLeft ? state.leftHand : state.rightHand;
-      const filterHand = isLeft ? state.rightHand : state.leftHand;
-      
-      console.log(`[Gesture] isLeftHandNotes=${isLeft}, leftHand=${state.leftHand ? 'present' : 'null'}, rightHand=${state.rightHand ? 'present' : 'null'}`);
-      
-      // Filter hand: Y axis controls filter cutoff
-      if (filterHand) {
-        const filterY = filterHand.y;
-        setCurrentFilter(filterY);
-        if (!canUseExternalMidi) {
-          synthRef.current?.setFilterCutoff(filterY);
-        }
-        console.log(`[Gesture] Filter hand Y: ${filterY.toFixed(2)} → cutoff`);
-      }
-      
-      // Notes hand: X = pitch (left=low, right=high), Y controls legato<->arp transition
-      if (notesHand?.isPinching) {
-        const normalizedX = notesHand.x;
-        const normalizedY = notesHand.y;
-        
-        const scaleNotes = getMidiScaleNotesForKeyAndScale(selectedCamelotKey, selectedScaleRef.current);
-        const midiNote = quantizeToNamedScale(normalizedX, selectedCamelotKey, selectedScaleRef.current);
-        
-        console.log(`[Gesture] Scale: ${selectedCamelotKey}, notes: [${scaleNotes.join(',')}], X=${normalizedX.toFixed(2)}→M${midiNote}`);
-        
-        // Hysteresis around Y thresholds to avoid mode jitter.
-        const prevMode = playModeRef.current;
-        const arpEnter = 0.35;
-        const arpExit = 0.45;
-        const legatoEnter = 0.65;
-        const legatoExit = 0.55;
-
-        const isArpeggioMode =
-          prevMode === 'arpeggio' ? normalizedY < arpExit : normalizedY < arpEnter;
-        const isLegatoMode =
-          prevMode === 'legato' ? normalizedY > legatoExit : normalizedY > legatoEnter;
-        const isMidRange = !isArpeggioMode && !isLegatoMode;
-        
-        const newMode: 'legato' | 'arpeggio' | 'normal' = isLegatoMode ? 'legato' : isArpeggioMode ? 'arpeggio' : 'normal';
-        if (playModeRef.current !== newMode) {
-          playModeRef.current = newMode;
-          setPlayMode(newMode);
-        }
-
-        if (!canUseExternalMidi) {
-          synthRef.current?.setAdsrFromYAxis(normalizedY);
-          const env = synthRef.current?.getCurrentAdsr();
-          if (env) setAdsrDebug(env);
-        }
-        
-        let shouldPlay = false;
-        const quant = beatQuantizationRef.current;
-        
-        const checkBeatQuant = (): boolean => {
-          if (quant === 'off' || !isBPMTrackingRef.current) return true;
-          
-          const beatPhase = beatPhaseRef.current;
-          const threshold = quant === 'sixteenth' ? 0.125 : quant === 'eighth' ? 0.25 : 0.5;
-          
-          const onBeat = beatPhase < threshold || (beatPhase > 0.5 && beatPhase < 0.5 + threshold);
-          return onBeat;
-        };
-        
-        if (isArpeggioMode) {
-          shouldPlay = true;
-        } else if (isLegatoMode) {
-          shouldPlay = checkBeatQuant();
-        } else if (isMidRange) {
-          shouldPlay = checkBeatQuant();
-        } else {
-          shouldPlay = true;
-        }
-        
-        console.log(`[Gesture] Pitch: X=${normalizedX.toFixed(2)}→M${midiNote}, Y=${normalizedY.toFixed(2)} mode=${isLegatoMode ? 'LEGATO' : isArpeggioMode ? 'ARP' : 'MID'} quant=${quant} play=${shouldPlay}`);
-        
-        if (shouldPlay) {
-          setCurrentNote(midiNote);
-          setCurrentNoteName(midiToNoteName(midiNote));
-          
-          if (isArpeggioMode && arpRef.current) {
-            // In ARP zone (lower Y), deeper down means shorter ADSR + denser pulse.
-            const arpMorph = Math.min(Math.max((0.4 - normalizedY) / 0.4, 0), 1);
-            // Kaoss-like pulse mode: same note, same synth, rhythmic gating by BPM.
-            arpRef.current.setPulseNote(midiNote);
-            arpRef.current.setBpm(currentBPM || 120);
-            arpRef.current.setDiffusion(arpMorph);
-            const gateRatio = 0.4 + arpMorph * 0.42;
-            const swing = 0.5 + arpMorph * 0.18;
-            arpRef.current.setGroove(gateRatio, swing);
-            setArpGrooveDebug({ gate: gateRatio, swing });
-            arpRef.current.setNoteCallback((arpMidi, gateMs) => {
-              if (canUseExternalMidi) {
-                externalMidiRef.current?.trigger(arpMidi, gateMs, 104);
-                return;
-              }
-              synthRef.current?.start();
-              synthRef.current?.triggerArpFromMidi(arpMidi, 0.34, gateMs);
-            });
-            void arpRef.current.start();
-          } else if (isLegatoMode || isMidRange) {
-            arpRef.current?.setPulseNote(null);
-            arpRef.current?.stop();
-            setArpGrooveDebug((prev) => ({ ...prev, gate: 0.62 }));
-            if (canUseExternalMidi) {
-              externalMidiRef.current?.playLegato(midiNote, isLegatoMode ? 108 : 96);
-              return;
-            }
-            synthRef.current?.start();
-            synthRef.current?.holdNoteFromMidi(midiNote, isLegatoMode ? 0.48 : 0.38);
-          }
-        }
-      } else {
-        if (canUseExternalMidi) {
-          externalMidiRef.current?.stopAll();
-        } else {
-          synthRef.current?.releaseNote();
-        }
-        arpRef.current?.setPulseNote(null);
-        arpRef.current?.stop();
-        setCurrentNote(null);
-        setCurrentNoteName(null);
-      }
+  const harmonyForSound=(id:number):Harmony=>nativePlaying.current.get(id)?.audibleHarmony??trackHarmony(harmonyRef.current,id);
+  const commitHarmony=(next:HarmonyState,persist=true,record=true)=>{
+    const before=record?historyBefore():null;harmonyRef.current=next;setHarmony(next);
+    selectedCamelotRef.current=next.global.camelot;selectedScaleRef.current=next.global.scale;
+    setSelectedCamelotKey(next.global.camelot);setSelectedScaleName(next.global.scale);
+    if(persist&&!saveDeck(deckRef.current,next))setTrackError('Unable to save project harmony');historyAfter(before,'Harmony');
+  };
+  const changeTrackData=(id:number,patch:Partial<TrackData>,record=true,group?:string)=>{
+    const fields=Object.keys(patch).filter(k=>k!=='solo'),before=record&&fields.length?historyBefore():null;
+    const next=deckRef.current.map((t,i)=>i===id?{...t,...patch}:t);deckRef.current=next;setDeck(next);
+    if(Object.keys(patch).some(k=>["level","pan","muted","solo"].includes(k)))saveDiagnosticMixer(next,masterRef.current);
+    historyAfter(before,fields.join(" / ")+" · Track "+(id+1),group??(fields.length===1&&["level","pan"].includes(fields[0])?id+":"+fields[0]:undefined));
+  };
+  const [mixerTimeline,setMixerTimeline]=useState<MixerTimeline|null>(readMixerTimeline);
+  const timelineRef=useRef(mixerTimeline),autoOrigin=useRef<number|null>(null);
+  const autoTake=useRef<GlobalAutomationTake|null>(null),autoEnabled=useRef(true);
+  const autoUndo=useRef<{timeline:MixerTimeline|null;legacy:(MixerAutomation|undefined)[]}|null>(null);
+  const autoRoute=useRef(false),autoKey=useRef(''),autoBusy=useRef(false),autoDrain=useRef<Promise<void>|null>(null),autoRevision=useRef(0),autoSentRevision=useRef(-1),autoQueued=useRef<{base:Record<string,unknown>;revision:number;timeline:Record<string,unknown>|null}|null>(null);
+  const nativeFrame=()=>nativeMeter.current?.clockFrame;
+  const autoPreview=(id:number)=>{const d=deckRef.current[id];return autoTake.current?.preview(id,d)??{level:d.level,pan:d.pan??0,muted:d.muted};};
+  const autoPosition=()=>!autoTake.current&&autoEnabled.current?timelinePosition(timelineRef.current,autoOrigin.current,nativeFrame()):null;
+  const autoReadValues=(id:number)=>{
+    const m=autoPreview(id),p=autoPosition(),curves=timelineRef.current?.tracks[id];
+    return {level:timelineValue(curves?.level,p,m.level),pan:timelineValue(curves?.pan,p,m.pan),muted:!!timelineValue(curves?.muted,p,+m.muted,true)};
+  };
+  const restartAutoPlayback=(origin:number|null)=>{
+    autoOrigin.current=origin;autoKey.current='';
+  };
+  const queueAutoMix=(base:Record<string,unknown>)=>{
+    const revision=autoRevision.current,key=JSON.stringify(base)+':'+revision;if(key===autoKey.current)return;autoKey.current=key;
+    const t=timelineRef.current;const timeline=t?{...t}:null;
+    autoQueued.current={base,revision,timeline};
+    if(autoBusy.current)return;autoBusy.current=true;
+    autoDrain.current=(async()=>{try{while(autoQueued.current){const request=autoQueued.current;autoQueued.current=null;const include=request.revision!==autoSentRevision.current;await invoke('pulse_transport_action',{command:{...request.base,...(include?{timeline:request.timeline}:{})}});if(include)autoSentRevision.current=request.revision;}}catch(e){autoKey.current='';autoSentRevision.current=-1;setTrackError('Mixer automation: '+String(e));}finally{autoBusy.current=false;autoDrain.current=null;}})();
+  };
+  const saveAutoDocument=(next:MixerTimeline|null,tracks=deckRef.current)=>{
+    const before=historyBefore();timelineRef.current=next;setMixerTimeline(next);if(tracks!==deckRef.current){deckRef.current=tracks;setDeck(tracks);}autoRevision.current++;autoKey.current='';
+    if(!saveDeck(tracks,harmonyRef.current,next))setTrackError('Automation changed in memory; save the project before closing.');historyAfter(before,'Mixer automation');
+  };
+  const rememberAuto=()=>{autoUndo.current={timeline:timelineRef.current,legacy:deckRef.current.map(t=>t.automation)};};
+  const finishAutoTake=(cancel=false)=>{
+    const take=autoTake.current;if(!take)return;autoTake.current=null;
+    if(!cancel){const next=take.commit(nativeFrame(),timelineRef.current?.loop??false);if(next){rememberAuto();saveAutoDocument(next);autoEnabled.current=true;restartAutoPlayback(nativePlaying.current.size?(nativeFrame()??null):null);}}
+    autoKey.current='';applyTrackMix();
+  };
+  const clearAuto=()=>{
+    const previous=timelineRef.current,legacy=deckRef.current.some(t=>!!t.automation);const hadTake=!!autoTake.current,undoTake=autoTake.current?.commit(nativeFrame(),previous?.loop??false)??previous;autoTake.current=null;
+    if(undoTake||legacy){autoUndo.current={timeline:undoTake,legacy:deckRef.current.map(t=>t.automation)};const tracks=deckRef.current.map(t=>{const {automation:_,...base}=t;return base;});saveAutoDocument(null,tracks);}
+    if(undoTake||legacy||hadTake){restartAutoPlayback(null);applyTrackMix();}
+  };
+  const mixerAutomationChange=(id:number,key:AutoParam,value:number)=>{
+    const d=deckRef.current[id],clock=nativeFrame();
+    if(autoTake.current&&autoTake.current.origin!==null&&clock!==undefined&&clock>=autoTake.current.origin&&nativePlaying.current.size){
+      if(!autoTake.current.record(id,key,value,clock,d)){setTrackError('Automation storage safety limit reached; finish/save this take.');}
+      applyTrackMix();return;
     }
-  }, [selectedCamelotKey, currentBPM, canUseExternalMidi]);
+    if(autoPosition()!==null&&timelineRef.current?.tracks[id]?.[key])return;
+    changeTrackData(id,{[key]:key==='muted'?!!value:value});applyTrackMix();
+  };
+  const currentMix=()=>mixTracks(deckRef.current,loopsRef.current.map(l=>l.isRunning()),activeTrackRef.current,masterRef.current.level,masterRef.current.muted);
+  const applyTrackMix=()=>{
+    if(switchingEngineRef.current)return;
+    const mix=currentMix();stereoBusRef.current?.setMaster(0,true);
+    if(isTauri()&&voicesRef.current.length===12&&(autoRoute.current||autoTake.current||timelineRef.current)){
+      autoRoute.current=true;
+      queueAutoMix({op:'automation_mix',timelineOrigin:autoEnabled.current&&!autoTake.current?autoOrigin.current:null,master:masterRef.current.level,masterMuted:masterRef.current.muted,tracks:deckRef.current.map((t,i)=>({...autoPreview(i),automation:{},solo:t.solo,audible:!!loopsRef.current[i]?.isRunning()||i===activeTrackRef.current,playing:nativePlaying.current.has(i)}))});
+      return;
+    }
+    voicesRef.current.forEach((v,i)=>{
+      const m=mix[i],engine=deckRef.current[i].engine;if(!m)return;
+      stereoBusRef.current?.setTrackLevel(i,0,true);
+      const pan=deckRef.current[i].pan??0,key=engine+':'+m.level+':'+m.muted+':'+pan+':'+v.surge.isActive();
+      if(v.mixKey===key)return;v.mixKey=key;
+      v.synth.setMasterOutput(m.level,m.muted||engine!=='internal');v.synth.pan(pan);
+      if(v.surge.isActive()){v.surge.master(m.level,m.muted||!isAU(engine));v.surge.pan(pan)}
+    });
+  };
+  const updateToneSettings=(change:(s:ToneSettings)=>ToneSettings,record=true,group?:string)=>{const next=change(toneSettingsRef.current);toneSettingsRef.current=next;setToneSettings(next);changeTrackData(activeTrackRef.current,{tone:next},record,group);if((deckRef.current[activeTrackRef.current].engine==='dexed'||(deckRef.current[activeTrackRef.current].engine==='surge'&&next.surgePreset>=5))&&!saveDeck(deckRef.current,harmonyRef.current))setTrackError('Unable to save voice settings');if(activeTrackRef.current===0)saveToneSettings(next);};
+  const getToneDefaults=(engine:ToneEngine,index:number):ToneValues=>engine==='dexed'?DEXED_DEFAULTS:engine==='surge'?(surgeRef.current?.presetDefaults(index)??INTERNAL_DEFAULTS):(synthRef.current?.getToneDefaults(index)??INTERNAL_DEFAULTS);
+  const restoreTone=(engine:ToneEngine,index:number)=>{const patch=toneSettingsRef.current.patches[engine][String(index)]??{};const values={...getToneDefaults(engine,index),...patch};liveToneRef.current=values;setLiveTone(values);fxTimeRef.current=0;if(isAU(engine))surgeRef.current?.parameters(engine==='dexed'?dexedPatch(values):values);else synthRef.current?.setToneParameters(values,values);};
+  const publishTrackNote=(id:number,note:number|null)=>{
+    const v=voicesRef.current[id];if(v&&v.note!==note){v.note=note;setTrackNotes(prev=>prev.map((n,i)=>i===id?note:n));}
+    if(activeTrackRef.current===id){setCurrentNote(note);setCurrentNoteName(note===null?null:midiToNoteName(note));}
+  };
+  // Record playback owns the clock even while the hand auditions a different
+  // note. All live commands on a native playing lane enter the same renderer.
+  const sendLive=(id:number,mode:number,note=0,velocity=0,gateFrames=0,intervalFrames=0)=>{
+    const a=nativePlaying.current.get(id);if(!a)return;
+    const state=liveTakeover.current.get(id),key=[mode,note,velocity,gateFrames,intervalFrames].join(':');
+    if(mode!==3&&state?.last===key)return;
+    if(state)state.last=key;
+    void invoke('pulse_transport_action',{command:{op:'transport_live',track:id,epoch:a.firstEpoch,serial:++liveSerial.current,mode,note,velocity,gateFrames,intervalFrames}}).catch(e=>setTrackError('Live takeover: '+String(e)));
+  };
+  const endLiveTakeover=(id:number,returnPattern=true)=>{
+    if(!liveTakeover.current.has(id))return;
+    const v=voicesRef.current[id];v?.arp.setPulseNote(null);v?.arp.stop();
+    if(returnPattern&&pendingPunch.current.has(id)){sendLive(id,1);return;}
+    if(returnPattern)sendLive(id,0);liveTakeover.current.delete(id);setLiveTrack(old=>old===id?null:old);
+  };
+  const stopTrackNotes=(id:number)=>{
+    const v=voicesRef.current[id];if(!v)return;if(nativePlaying.current.has(id)){v.fxAt=0;return;}v.arp.setPulseNote(null);v.arp.stop();v.surge.panic();v.synth.releaseNote();v.fxAt=0;publishTrackNote(id,null);
+    if(activeTrackRef.current===id){previewUntilRef.current=0;externalMidiRef.current?.stopAll();fxTimeRef.current=0;}
+  };
+  const stopRoleNotes=()=>{if(!switchingEngineRef.current)stopTrackNotes(activeTrackRef.current)};
+  const changeOctave=(delta:number)=>{if(toneSettingsRef.current.range==='full')return;stopRoleNotes();updateToneSettings(s=>({...s,octave:Math.max(-2,Math.min(2,s.octave+delta))}));};
+  const changeRange=(range:NoteRange)=>{stopRoleNotes();updateToneSettings(s=>({...s,range}));};
+  const changeHands=(left:boolean)=>{const before=historyBefore();endLiveTakeover(activeTrackRef.current);stopRoleNotes();isLeftHandNotesRef.current=left;setIsLeftHandNotes(left);updateToneSettings(s=>({...s,leftNotes:left}),false);historyAfter(before,'Swap hands');};
+  const editTone=(open:boolean)=>{toneOpenRef.current=open;setToneOpen(open);const v=voicesRef.current[activeTrackRef.current];if(v)v.hold=open;fxTimeRef.current=0;};
+  const previewTone=(durationMs=1400)=>{if(switchingEngineRef.current||loopRef.current?.isRunning())return;const ms=typeof durationMs==='number'?Math.min(3800,Math.max(100,durationMs)):1400;stopRoleNotes();const h=harmonyForSound(activeTrackRef.current);const note=quantizePerformanceNote(.5,h.camelot,h.scale,toneSettingsRef.current.octave,toneSettingsRef.current.range);previewUntilRef.current=performance.now()+ms+100;if(surgeModeRef.current)surgeRef.current?.pulse(note,ms,96);else if(!canUseExternalMidiRef.current){synthRef.current?.start();synthRef.current?.triggerArpFromMidi(note,.35,ms);}};
+  const editToneParameter=(engine:ToneEngine,index:number,k:ToneParameter,value:number)=>{if(switchingEngineRef.current||!supportsToneParameter(engine,k))return;const patch={[k]:value};const next={...liveToneRef.current,...patch};liveToneRef.current=next;setLiveTone(next);updateToneSettings(s=>({...s,patches:{...s.patches,[engine]:{...s.patches[engine],[String(index)]:{...s.patches[engine][String(index)],...patch}}}}),true,activeTrackRef.current+':tone:'+engine+':'+index+':'+k);if(isAU(engine))surgeRef.current?.parameters(patch);else synthRef.current?.setToneParameters(patch,next);};
+  const editMapping=(engine:ToneEngine,axis:'x'|'y',value:AxisAssignment)=>{if(!supportsToneParameter(engine,value))return;updateToneSettings(s=>({...s,mapping:{...s.mapping,[engine]:assignAxis(s.mapping[engine],axis,value)}}));fxTimeRef.current=0;};
+  const handleGesture = useCallback((state: GestureState,fromLoop=false,trackId=activeTrackRef.current) => {
+    const selected=trackId===activeTrackRef.current;
+    if(!fromLoop){
+      physicalGestureRef.current=state;setGestureState(state);
+      if(!nativePlaying.current.has(trackId)&&!loopRef.current?.isPlaying())loopRef.current?.capture(captureRoles(state,isLeftHandNotesRef.current,toneOpenRef.current));
+    }
+    const v=voicesRef.current[trackId];if(!v||(selected&&switchingEngineRef.current)||v.starting)return;
+    const data=deckRef.current[trackId],tone=selected?toneSettingsRef.current:data.tone,arpSettings=selected?arpSettingsRef.current:data.arp;
+    const notesHand=isLeftHandNotesRef.current?state.leftHand:state.rightHand;
+    const filterHand=isLeftHandNotesRef.current?state.rightHand:state.leftHand;
+    const {bpm,external}=readLiveGestureControls(selectedCamelotRef,selectedScaleRef,currentBPMRef,canUseExternalMidiRef);
+    const {camelot:key,scale}=harmonyForSound(trackId);
+    const useSurge=isAU(data.engine)&&v.surge.isActive(),canUseExternalMidi=selected&&data.engine==='external'&&external;
+    if(isAU(data.engine)&&!useSurge){
+      // Recover only the failed lane; never reset the shared transport or rewrite a loop.
+      const now=performance.now();
+      if((fromLoop||selected)&&!v.starting&&(v.retries??0)<2&&now>=(v.retryAt??0)){
+        v.retries=(v.retries??0)+1;v.retryAt=now+2000;
+        void ensureTrackVoice(trackId).catch(()=>{});
+      }
+      return;
+    }
+    if(data.engine==='external'&&!selected)return;
+    const hold=selected?toneOpenRef.current:v.hold;
+    const liveFx=isLeftHandNotesRef.current?physicalGestureRef.current.rightHand:physicalGestureRef.current.leftHand;
+    const nativeLane=nativePlaying.current.has(trackId),recording=!!loopsRef.current[trackId]?.isRecording();
+    // NOTES presence, not pinch, claims the selected lane. A one-frame
+    // tracking miss does not hand the voice back. FX is independently owned.
+    if(!fromLoop&&nativeLane&&selected){
+      let live=liveTakeover.current.get(trackId);
+      if(notesHand){
+        if(!live){live={misses:0,last:''};liveTakeover.current.set(trackId,live);setLiveTrack(trackId);v.arp.setPulseNote(null);v.arp.stop();sendLive(trackId,1);}
+        live.misses=0;
+      }else if(live&&++live.misses>=2){
+        if(recording){v.arp.setPulseNote(null);v.arp.stop();sendLive(trackId,1);}
+        else endLiveTakeover(trackId);
+      }
+      if(recording&&(notesHand||!live||live.misses>=2))loopsRef.current[trackId]?.capture(captureRoles(state,isLeftHandNotesRef.current,toneOpenRef.current));
+    }
+    const liveNative=!fromLoop&&nativeLane&&liveTakeover.current.has(trackId);
+    const fxOnly=!fromLoop&&!!loopRef.current?.isPlaying()&&!liveNative;
+    // Live selected FX overrides recorded automation, but never drives the recorded NOTES.
+    if(fromLoop&&selected&&liveFx&&!hold){/* live camera owns FX while present */}
+    else if(filterHand&&!canUseExternalMidi&&!hold){
+      const engine:ToneEngine=data.engine==='dexed'?'dexed':useSurge?'surge':'internal',now=performance.now(),old=selected?liveToneRef.current:v.liveTone;
+      const target=mapFx(tone.mapping[engine],filterHand.x,filterHand.y),patch=smoothTone(old,target,v.fxAt?now-v.fxAt:16);v.fxAt=now;
+      const next={...old,...patch};v.liveTone=next;
+      if(Object.entries(patch).some(([k,x])=>old[k as ToneParameter]!==x)){
+        if(selected){liveToneRef.current=next;setLiveTone(next);setCurrentFilter(next.cutoff);}
+        if(useSurge)v.surge.modulate(patch);else v.synth.setToneParameters(patch,next);
+      }
+    }else v.fxAt=0;
+    if(fxOnly||(!fromLoop&&nativeLane&&!liveNative)||(!fromLoop&&nativeStartingLanes.current.has(trackId)))return;
+    if(liveNative&&!notesHand)return; // Silence/return is handled at the ownership transition above.
+    if(fromLoop&&nativePlaying.current.has(trackId))return; // Native clock owns recorded NOTES.
+    if(selected&&performance.now()<previewUntilRef.current)return;
+    if(notesHand?.isPinching){
+      const normalizedY=1-notesHand.y;
+      const midiNote=quantizePerformanceNote(notesHand.x,key,scale,tone.octave,tone.range);
+      const prev=v.mode;
+      const arp=prev==='arpeggio'?normalizedY<.45:normalizedY<.35;
+      const legato=prev==='legato'?normalizedY>.55:normalizedY>.65;
+      const newMode=legato?'legato':arp?'arpeggio':'normal';
+      if(v.mode!==newMode){v.mode=newMode;if(selected){playModeRef.current=newMode;setPlayMode(newMode);}}
+      const quant=beatQuantizationRef.current,phase=beatPhaseRef.current;
+      const threshold=quant==='sixteenth'?.125:quant==='eighth'?.25:.5;
+      if(!arp&&quant!=='off'&&isBPMTrackingRef.current&&!(phase<threshold||phase>.5&&phase<.5+threshold))return;
+      if(arp){
+        const rate=resolveArpRate(arpSettings,Math.min(1,Math.max(0,(.4-normalizedY)/.4)));
+        v.arp.setRate(rate);if(selected)setEffectiveArpRate(rate);
+        if(arpSettings.pattern==='pulse')v.arp.setPulseNote(midiNote);
+        else{
+          v.arp.setPulseNote(null);v.arp.setPattern(arpSettings.pattern);
+          v.arp.setPerformancePool(anchoredPool(performanceNotes(key,scale,tone.octave,tone.range),midiNote,arpSettings.span));
+        }
+        v.arp.setBpm(bpm);v.arp.setGroove(arpSettings.gate,arpSettings.swing);
+        v.arp.setNoteCallback((n,gate,interval)=>{
+          if(activeTrackRef.current===trackId&&switchingEngineRef.current)return;
+          if(liveNative){
+            if(!liveTakeover.current.has(trackId)||!nativePlaying.current.has(trackId))return;
+            sendLive(trackId,3,n,104,Math.max(1,Math.round(gate*48)),Math.max(1,Math.round(interval*48)));return;
+          }
+          publishTrackNote(trackId,n);
+          if(useSurge)v.surge.pulse(n,gate,104);
+          else if(canUseExternalMidi)externalMidiRef.current?.trigger(n,gate,104);
+          else{v.synth.start();v.synth.triggerRhythmicPulse(n,.34,gate,interval);}
+        });
+        void v.arp.start();
+      }else{
+        v.arp.setPulseNote(null);v.arp.stop();publishTrackNote(trackId,midiNote);
+        if(liveNative)sendLive(trackId,2,midiNote,legato?108:96);
+        else if(useSurge)v.surge.hold(midiNote,legato?108:96);
+        else if(canUseExternalMidi)externalMidiRef.current?.playLegato(midiNote,legato?108:96);
+        else{v.synth.start();v.synth.holdNoteFromMidi(midiNote,legato?.48:.38);}
+      }
+    }else{
+      if(liveNative)sendLive(trackId,1);else if(useSurge)v.surge.release();else if(canUseExternalMidi)externalMidiRef.current?.stopAll();else v.synth.releaseNote();
+      v.arp.setPulseNote(null);v.arp.stop();publishTrackNote(trackId,null);
+    }
+  },[]);
+
+  useEffect(()=>{
+    const shared=new SharedBeatTransport(()=>currentBPMRef.current||120);sharedRef.current=shared;
+    let visible=deckRef.current.map(d=>idleSnapshot(d));let displayTimer:ReturnType<typeof setTimeout>|undefined;
+    const publish=()=>{if(displayTimer!==undefined)clearTimeout(displayTimer);displayTimer=undefined;setLoopSnapshots([...visible]);};
+    const loops=deckRef.current.map((data,id)=>new GestureLoop(data.sequence,snapshot=>{
+      const prev=visible[id];visible[id]=snapshot;
+      if(prev?.mode!==snapshot.mode){applyTrackMix();publish();}
+      else if(prev?.length!==snapshot.length||prev?.pendingLength!==snapshot.pendingLength)publish();
+      else if(displayTimer===undefined)displayTimer=setTimeout(publish,33);
+    },frame=>handleGesture(roleGesture(frame,isLeftHandNotesRef.current),true,id),()=>stopTrackNotes(id),
+    pattern=>{changeTrackData(id,{sequence:pattern});recordSeed.current.delete(id);if(!saveDeck(deckRef.current))setTrackError('REC сохранён только в памяти: не удалось записать колоду. Не закрывайте PULSE.');else saveDiagnosticMixer(deckRef.current,masterRef.current);},()=>currentBPMRef.current||120,()=>performance.now(),shared,data.length));
+    loopsRef.current=loops;loopRef.current=loops[0];
+    loops.forEach((loop,id)=>{if(id>0&&!deckRef.current[id].sequence&&deckRef.current[id].length===undefined)loop.setLength(loops[0].snapshot().length);});
+    visible=loops.map(l=>l.snapshot());publish();
+    return()=>{if(displayTimer!==undefined)clearTimeout(displayTimer);loops.forEach(l=>l.dispose());loopsRef.current=[];loopRef.current=null;sharedRef.current=null;};
+  },[handleGesture]);
 
   useEffect(() => {
     isLeftHandNotesRef.current = isLeftHandNotes;
@@ -581,30 +789,14 @@ function App() {
     scaleModeRef.current = scaleMode;
   }, [scaleMode]);
 
-  const toggleView = useCallback(() => {
-    uiStore.toggleView();
-  }, [uiStore]);
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key.toLowerCase() !== "d") return;
-      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement) {
-        return;
-      }
-      event.preventDefault();
-      toggleView();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [toggleView]);
-
   useEffect(() => {
     try {
-      localStorage.setItem(PERFORMANCE_VARIANT_STORAGE_KEY, performanceVariant);
+      // The only performance view is A2. Discard obsolete saved UI variants.
+      localStorage.removeItem(LEGACY_PERFORMANCE_VARIANT_STORAGE_KEY);
     } catch {
       // ignore storage errors
     }
-  }, [performanceVariant]);
+  }, []);
 
   useEffect(() => {
     isBPMTrackingRef.current = _isBPMTracking;
@@ -615,15 +807,51 @@ function App() {
     keyDetectorRef.current?.setSensitivity(micSensitivity);
   }, [micSensitivity]);
 
+  const nativeLayout=(tracks:TrackData[])=>tracks.map(d=>{
+    if(d.engine==='dexed'){const preset=d.tone.dexedPreset;return {engine:'dexed',preset,patch:dexedPatch(d.tone.patches.dexed[String(preset)])};}
+    if(d.engine==='surge'){const preset=Math.max(0,Math.min(4095,Math.trunc(d.tone.surgePreset)));return {engine:'surge',preset,patch:d.tone.patches.surge[String(preset)]??{}};}
+    const preset=nativeInternalPreset(d.tone.internalPreset);return {engine:'internal',preset,patch:{...nativeInternalDefaults(preset),...d.tone.patches.internal[String(preset)]}};
+  });
+  const prepareNativeLayout=async(tracks:TrackData[],voiceIds?:(string|null)[])=>{
+    const layout=nativeLayout(tracks).map((l,i)=>voiceIds?.[i]?{...l,voiceId:voiceIds[i]}:l);
+    const result=await invoke<HostResponse>('pulse_transport_action',{command:{op:'configure_engines',layout}});
+    if(!result.ok||!result.ready||!result.layout||!result.lanePresets||result.layout.length!==layout.length||layout.some((l,i)=>l.engine!==result.layout?.[i]||l.preset!==result.lanePresets?.[i]))throw Error('Native engine layout failed verification');
+    autoKey.current='';autoSentRevision.current=-1;autoRevision.current++;
+    if(result.startupFallback)setTrackError('Audio ready. Live voice standby unavailable; use Stop to select voices.');
+    return result;
+  };
   useEffect(() => {
-    synthRef.current = new SynthEngine();
+    let alive=true;let warmupTimer:number|undefined;
+    const internalContext=typeof AudioContext!=='undefined'?new AudioContext({sampleRate:48000}):undefined;
+    // Shared graph is selected only if the audio-worklet path is available. No fake master reads.
+    const bus=internalContext&&internalContext.audioWorklet&&typeof AudioWorkletNode!=='undefined'&&typeof internalContext.createStereoPanner==='function'?new StereoBus(internalContext,deckRef.current.length):null;
+    stereoBusRef.current=bus;if(bus)void bus.ready.catch(e=>setTrackError('Shared stereo bus: '+String(e)));
+    const initialize=async()=>{
+    let prepared:HostResponse|undefined;
+    if(isTauri()){try{prepared=await prepareNativeLayout(deckRef.current);}catch(e){if(alive)setTrackError('Native graph: '+String(e));return;}}
+    if(!alive)return;
+    voicesRef.current=deckRef.current.map((d,id)=>{
+      
+      const synth=new NativeInternalLayer(id,d.engine==='internal',message=>setTrackError('Native Internal '+(id+1)+': '+message)),surge=new SurgeLayer(undefined,message=>{if(activeTrackRef.current===id)setSurgeError(message);else setTrackError('Track '+(id+1)+': '+message);},id,undefined);
+      const idx=prepared?nativeInternalPreset(d.tone.internalPreset):synth.setPresetByIndex(d.tone.internalPreset);d.tone={...d.tone,internalPreset:idx};
+      const internalTone={...synth.getToneDefaults(idx),...d.tone.patches.internal[String(idx)]};
+      if(prepared){synth.adoptPrepared(idx,internalTone);surge.adoptPrepared(prepared,id);}else synth.setToneParameters(internalTone,internalTone);
+      const liveTone=prepared&&isAU(d.engine)?{...surge.presetDefaults(surge.index()),...d.tone.patches[d.engine][String(surge.index())]}:internalTone;
+      return {synth,surge,arp:new Arpeggiator(),liveTone,mode:'normal',fxAt:0,hold:false,note:null};
+    });
+    synthRef.current=voicesRef.current[0].synth;surgeRef.current=voicesRef.current[0].surge;arpRef.current=voicesRef.current[0].arp;
     setInternalPresetNames(synthRef.current.getPresetNames());
-    setInternalPresetIndex(synthRef.current.getCurrentPresetIndex());
+    const restored=prepared?nativeInternalPreset(toneSettingsRef.current.internalPreset):synthRef.current.setPresetByIndex(toneSettingsRef.current.internalPreset);
+    toneSettingsRef.current.internalPreset=restored;
+    setInternalPresetIndex(restored);if(prepared){const v=voicesRef.current[0];liveToneRef.current=v.liveTone;setLiveTone(v.liveTone);setSurgeNames(v.surge.names());setSurgePreset(v.surge.index());}else restoreTone('internal',restored);
     setAdsrDebug(synthRef.current.getCurrentAdsr());
-    arpRef.current = new Arpeggiator();
     externalMidiRef.current = new ExternalMidiLayer();
+    applyTrackMix();
+    for(let id=0;id<voicesRef.current.length;id++)if(isAU(deckRef.current[id].engine))void ensureTrackVoice(id).catch(()=>{});
     trackerRef.current = new HandTracker();
     trackerRef.current.setHandMode(isLeftHandNotes);
+    const tracker=trackerRef.current;
+    warmupTimer=window.setTimeout(()=>{if(!cameraStartingRef.current)void tracker.prewarm();},300);
     keyDetectorRef.current = new KeyDetector();
     keyDetectorRef.current.setSensitivity(micSensitivity);
     smartAudioRef.current = new SmartAudioEngine();
@@ -637,14 +865,15 @@ function App() {
       pushTeletype("JEPA_FALLBACK", "personalization profile active");
     }
     setIsReady(true);
+    };void initialize();
 
     return () => {
+      alive=false;if(warmupTimer!==undefined)window.clearTimeout(warmupTimer);
       trackerRef.current?.dispose();
       keyDetectorRef.current?.stop();
       smartAudioRef.current?.stop();
-      synthRef.current?.dispose();
-      externalMidiRef.current?.stopAll();
-      arpRef.current?.dispose();
+      voicesRef.current.forEach(v=>{v.synth.dispose();if(v.surge.isActive())void v.surge.stop();v.arp.dispose();});
+      voicesRef.current=[];bus?.dispose();if(stereoBusRef.current===bus)stereoBusRef.current=null;if(internalContext&&internalContext.state!=='closed')void internalContext.close();externalMidiRef.current?.stopAll();
       scaleInferenceRef.current?.reset();
       jepaResolverRef.current = null;
       if (simIntervalRef.current) {
@@ -733,6 +962,7 @@ function App() {
   }, []);
 
   const selectNextVst = useCallback(async () => {
+    if(isTauri()){setVstRackError('VST3 host is not yet available in the native graph.');return;}
     try {
       setAutoSynthEnabled(false);
       setAudioLayerMode('external');
@@ -745,6 +975,7 @@ function App() {
   }, []);
 
   const selectPrevVst = useCallback(async () => {
+    if(isTauri()){setVstRackError('VST3 host is not yet available in the native graph.');return;}
     try {
       setAutoSynthEnabled(false);
       setAudioLayerMode('external');
@@ -789,21 +1020,23 @@ function App() {
   }, [suggestedVST, autoSynthEnabled]);
 
   useEffect(() => {
-    if (audioLayerMode !== 'internal' || !autoInternalPresetEnabled || !detectedGenre) return;
+    if (switchingEngineRef.current || audioLayerMode !== 'internal' || !autoInternalPresetEnabled || !detectedGenre) return;
     const nextIndex = mapGenreToInternalPresetIndex(detectedGenre);
+    if(nextIndex===toneSettingsRef.current.internalPreset)return;
     const applied = synthRef.current?.setPresetByIndex(nextIndex);
     if (typeof applied === 'number') {
-      setInternalPresetIndex(applied);
+      setInternalPresetIndex(applied);updateToneSettings(s=>({...s,internalPreset:applied}),false);restoreTone("internal",applied);
     }
   }, [audioLayerMode, autoInternalPresetEnabled, detectedGenre]);
 
   useEffect(() => {
-    if (audioLayerMode === 'external') {
-      synthRef.current?.stop();
-    } else {
-      externalMidiRef.current?.stopAll();
-    }
-  }, [audioLayerMode]);
+    surgeModeRef.current=isAU(audioLayerMode);
+    if(!isTauri()&&deckRef.current[activeTrackRef.current].engine!==audioLayerMode)changeTrackData(activeTrackRef.current,{engine:audioLayerMode});
+    if (audioLayerMode !== 'internal')synthRef.current?.stop();
+    if (audioLayerMode !== 'external') externalMidiRef.current?.stopAll();
+    if (!isAU(audioLayerMode) && surgeRef.current?.isActive()) void surgeRef.current.stop();
+    applyTrackMix();
+  }, [audioLayerMode,activeTrack]);
 
   useEffect(() => {
     if (lastAudioLayerRef.current === null) {
@@ -817,6 +1050,7 @@ function App() {
   }, [audioLayerMode, pushTeletype]);
 
   const ensureExternalLayerReady = useCallback(async (): Promise<boolean> => {
+    if(isTauri())return false;
     setAudioLayerMode('external');
     if (!externalMidiRef.current?.isReady()) {
       await refreshMidiOutputs();
@@ -825,8 +1059,8 @@ function App() {
   }, [refreshMidiOutputs]);
 
   useEffect(() => {
-    if (isSmartAudioActive && selectedCamelotKey && !canUseExternalMidi) {
-      const scaleNotes = getMidiScaleNotesForKeyAndScale(selectedCamelotKey, selectedScaleRef.current);
+    if (isSmartAudioActive && selectedCamelotKey && !canUseExternalMidi && !canUseSurge) {
+      const h=harmonyForSound(activeTrackRef.current);const scaleNotes = getMidiScaleNotesForKeyAndScale(h.camelot,h.scale);
       if (scaleNotes && scaleNotes.length > 0) {
         const rootNote = scaleNotes[Math.floor(scaleNotes.length / 2)];
         synthRef.current?.start();
@@ -835,7 +1069,7 @@ function App() {
         setTimeout(() => synthRef.current?.stop(), 200);
       }
     }
-  }, [selectedCamelotKey, isSmartAudioActive, canUseExternalMidi]);
+  }, [selectedCamelotKey, isSmartAudioActive, canUseExternalMidi, canUseSurge]);
 
   useEffect(() => {
     if (isSimulating && synthRef.current) {
@@ -843,17 +1077,19 @@ function App() {
       const filterY = isLeftHandNotes ? simY : 0.5;
       
       // Filter: Y axis
-      if (!canUseExternalMidi) {
+      if (canUseSurge) surgeRef.current?.cutoff(filterY);
+      else if (!canUseExternalMidi) {
         synthRef.current.setFilterCutoff(filterY);
       }
       setCurrentFilter(filterY);
       
       if (simPinch) {
         // Pitch: X axis
-        const midiNote = quantizeToNamedScale(noteX, selectedCamelotKey, selectedScaleRef.current);
+        const h=harmonyForSound(activeTrackRef.current);const midiNote = quantizePerformanceNote(noteX,h.camelot,h.scale,toneSettingsRef.current.octave,toneSettingsRef.current.range);
         setCurrentNote(midiNote);
         setCurrentNoteName(midiToNoteName(midiNote));
-        if (canUseExternalMidi) {
+        if (canUseSurge) surgeRef.current?.hold(midiNote,104);
+        else if (canUseExternalMidi) {
           externalMidiRef.current?.playLegato(midiNote, 104);
         } else {
           synthRef.current.start();
@@ -861,7 +1097,8 @@ function App() {
           synthRef.current.setVolume(0.5);
         }
       } else {
-        if (canUseExternalMidi) {
+        if (canUseSurge) surgeRef.current?.release();
+        else if (canUseExternalMidi) {
           externalMidiRef.current?.stopAll();
         } else {
           synthRef.current.stop();
@@ -875,7 +1112,7 @@ function App() {
         rightHand: { x: isLeftHandNotes ? 0.5 : simX, y: isLeftHandNotes ? 0.5 : simY, z: 0, isPinching: simPinch },
       });
     }
-  }, [isSimulating, simY, simX, simPinch, selectedCamelotKey, isLeftHandNotes, canUseExternalMidi]);
+  }, [isSimulating, simY, simX, simPinch, selectedCamelotKey, isLeftHandNotes, canUseExternalMidi, canUseSurge]);
 
   const handleTrackingError = async (error: unknown) => {
     console.error("[App] Hand tracking error:", error);
@@ -884,12 +1121,17 @@ function App() {
   };
 
   const startTracking = async () => {
+    if(cameraStartingRef.current || isTracking)return;
     if (!videoRef.current || !canvasRef.current || !trackerRef.current) {
       console.error("[App] Missing refs");
       return;
     }
 
+    cameraStartingRef.current=true;
+    const trace = new StartupTiming('camera');
+    const stage = (name: StartupStage, label: string) => { trace.begin(name);setCameraStartup(label); };
     try {
+      stage('permission','Checking permission…');
       console.log("[App] Requesting camera permission...");
       
       // Check if permissions API is available
@@ -905,6 +1147,7 @@ function App() {
         }
       }
 
+      stage('get_user_media','Opening camera…');
       console.log("[App] Calling getUserMedia...");
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { width: 640, height: 480, facingMode: "user" },
@@ -913,27 +1156,41 @@ function App() {
       streamRef.current = stream;
       console.log("[App] Camera stream obtained:", stream.id);
 
+      stage('video_play','Starting video…');
       // Put stream on video element
       videoRef.current.srcObject = stream;
       await videoRef.current.play();
+      const width = videoRef.current.videoWidth;
+      const height = videoRef.current.videoHeight;
+      if (width > 0 && height > 0) setFrameSize({ width, height });
       console.log("[App] Video playing");
 
+      stage('model_init','Loading hand model…');
       console.log("[App] Starting hand tracking...");
       await trackerRef.current.initialize(
         videoRef.current,
         canvasRef.current,
         handleGesture,
-        (error) => { void handleTrackingError(error); }
+        (error) => { void handleTrackingError(error); },
+        uiStore.activeView !== "performance"
       );
+      stage('first_frame','Processing first frame…');
       await trackerRef.current.start();
+      trace.finish(true);
       console.log("[App] Tracking started");
       setIsTracking(true);
     } catch (error) {
+      trace.finish(false);
       await handleTrackingError(error);
-    }
+    } finally {cameraStartingRef.current=false;setCameraStartup(null);}
   };
 
   const stopTracking = async () => {
+    // Camera and playback are independent in native mode. Turning the camera
+    // off releases only the live gesture, never the saved native patterns.
+    if(!nativePlaying.current.size)loopsRef.current.forEach(l=>l.stop());
+    if(loopsRef.current[activeTrackRef.current]?.isRecording())finishRecording(activeTrackRef.current);
+    endLiveTakeover(activeTrackRef.current);
     trackerRef.current?.stop();
     
     // Stop camera stream
@@ -946,10 +1203,15 @@ function App() {
     }
     
     setIsTracking(false);
-    if (canUseExternalMidi) {
-      externalMidiRef.current?.stopAll();
-    } else {
-      synthRef.current?.stop();
+    physicalGestureRef.current={leftHand:null,rightHand:null};setGestureState({ leftHand: null, rightHand: null });
+    setCurrentNote(null);
+    setCurrentNoteName(null);
+    arpRef.current?.setPulseNote(null);
+    arpRef.current?.stop();
+    if(!nativePlaying.current.has(activeTrackRef.current)){
+      if(canUseSurge)surgeRef.current?.panic();
+      else if(canUseExternalMidi)externalMidiRef.current?.stopAll();
+      else synthRef.current?.stop();
     }
   };
 
@@ -960,16 +1222,18 @@ function App() {
 
   const stopSimulation = () => {
     setIsSimulating(false);
-    if (canUseExternalMidi) {
+    if(canUseSurge)surgeRef.current?.panic();
+    else if (canUseExternalMidi) {
       externalMidiRef.current?.stopAll();
     } else {
       synthRef.current?.stop();
     }
-    setGestureState({ leftHand: null, rightHand: null });
+    physicalGestureRef.current={leftHand:null,rightHand:null};setGestureState({ leftHand: null, rightHand: null });
   };
 
   const handleTestSound = async () => {
-    if (canUseExternalMidi) {
+    if(canUseSurge)surgeRef.current?.pulse(69,280,108);
+    else if (canUseExternalMidi) {
       externalMidiRef.current?.trigger(69, 280, 108);
     } else {
       synthRef.current?.triggerNote(440);
@@ -980,6 +1244,7 @@ function App() {
   };
 
   const playCalibrationNote = (midiNote: number) => {
+    if(canUseSurge){surgeRef.current?.pulse(midiNote,320,108);return;}
     if (canUseExternalMidi) {
       externalMidiRef.current?.trigger(midiNote, 320, 108);
       return;
@@ -997,7 +1262,9 @@ function App() {
       setIsListening(false);
       setIsBPMTracking(false);
       isBPMTrackingRef.current = false;
-      setCurrentBPM(0);
+      const fallback = tempoModeRef.current === "manual" ? manualBpmRef.current : 120;
+      currentBPMRef.current = fallback;
+      setCurrentBPM(tempoModeRef.current === "manual" ? fallback : 0);
       setBeatPhase(0);
       setBpmConfidence(0);
       setDetectedKey(null);
@@ -1035,8 +1302,10 @@ function App() {
           );
           lockedBpmRef.current = locked;
           const displayBpm = Math.round(locked);
-          setCurrentBPM(displayBpm);
-          currentBPMRef.current = displayBpm;
+          if (tempoModeRef.current === "auto") {
+            setCurrentBPM(displayBpm);
+            currentBPMRef.current = displayBpm;
+          }
           setBeatPhase(beat);
           setBpmConfidence(confidence);
           setIsBPMTracking(true);
@@ -1092,7 +1361,7 @@ function App() {
             console.log(`[SmartAudio] Scale COMMIT(${reason}):`, lastScaleRef.current, "→", scaleName);
             lastScaleRef.current = scaleName;
             lastScaleCommitAtRef.current = now;
-            setSelectedScaleName(scaleName);
+            commitHarmony(detectedHarmony(harmonyRef.current,{scale:scaleName}),true,false);
             pushTeletype("SCALE_COMMIT", telemetryScaleCommit(scaleName, reason));
             const currentBPM = currentBPMRef.current || 120;
             const genreResult = detectGenre(currentBPM, scaleName);
@@ -1230,11 +1499,11 @@ function App() {
             const keyHoldPassed = now - lastKeyCommitAtRef.current >= requiredKeyHoldMs;
 
             if (enoughKeyEvidence && keyHoldPassed) {
-              setSelectedCamelotKey(normalizedKey);
+              commitHarmony(detectedHarmony(harmonyRef.current,{camelot:normalizedKey}),true,false);
               if (scaleModeRef.current === 'auto' && !lastScaleRef.current) {
                 const mapped = CAMELOT_TO_SCALE[normalizedKey];
                 if (mapped) {
-                  setSelectedScaleName(mapped);
+                  commitHarmony(detectedHarmony(harmonyRef.current,{scale:mapped}),true,false);
                   lastScaleRef.current = mapped;
                 }
               }
@@ -1255,9 +1524,36 @@ function App() {
     }
   };
 
-  const handleCamelotChange = (key: string) => {
-    setSelectedCamelotKey(key);
+  const updateMasterOutput = (level: number, muted: boolean) => {
+    const before=historyBefore(),continuous=muted===masterRef.current.muted;setMasterOutput(level);setMasterMuted(muted);masterRef.current={level,muted};saveDiagnosticMixer(deckRef.current,masterRef.current);applyTrackMix();historyAfter(before,'Master',continuous?'master:level':undefined);
   };
+
+  const setManualTempo = (value: number) => {
+    if (!Number.isFinite(value)) return;
+    const before=historyBefore(),bpm = clampManualBpm(value);
+    arpRef.current?.setBpm(bpm,true);
+    manualBpmRef.current = bpm;
+    tempoModeRef.current = "manual";
+    currentBPMRef.current = bpm;
+    setTempoMode("manual");
+    setCurrentBPM(bpm);historyAfter(before,'Tempo','tempo');
+  };
+  const setAutoTempo = () => {
+    const before=historyBefore();tempoModeRef.current = "auto";
+    setTempoMode("auto");
+    const detected = isSmartAudioActive && _isBPMTracking ? Math.round(lockedBpmRef.current ?? 120) : 0;
+    currentBPMRef.current = detected || 120;
+    setCurrentBPM(detected);historyAfter(before,'Tempo mode');
+  };
+  const setManualKey=(key:string)=>{
+    const before=historyBefore();if(harmonyRef.current.scope==='all'){keyModeRef.current='manual';setKeyMode('manual');}
+    commitHarmony(editHarmony(harmonyRef.current,activeTrackRef.current,'camelot',key),true,false);historyAfter(before,'Key');
+  };
+  const setManualScale=(scale:string)=>{
+    const before=historyBefore();if(harmonyRef.current.scope==='all'){scaleModeRef.current='manual';setScaleMode('manual');}
+    commitHarmony(editHarmony(harmonyRef.current,activeTrackRef.current,'scale',scale),true,false);historyAfter(before,'Scale');
+  };
+  const handleCamelotChange=(key:string)=>setManualKey(key);
 
   const handleLaunchSurge = async () => {
     try {
@@ -1277,6 +1573,7 @@ function App() {
   };
 
   const handleSelectMidiOutput = (outputId: string) => {
+    if(isTauri()){setMidiLayerError('External MIDI is not supported by the native graph.');return;}
     setAudioLayerMode('external');
     setSelectedMidiOutputId(outputId);
     (async () => {
@@ -1297,15 +1594,550 @@ function App() {
   };
 
   const shiftInternalPreset = (delta: number) => {
-    setAudioLayerMode('internal');
+    if(switchingEngineRef.current)return;
+    changeTrackData(activeTrackRef.current,{engine:'internal'});setAudioLayerMode('internal');
     setAutoInternalPresetEnabled(false);
     const next = synthRef.current?.shiftPreset(delta);
     if (typeof next === 'number') {
-      setInternalPresetIndex(next);
+      setInternalPresetIndex(next);updateToneSettings(s=>({...s,internalPreset:next}));restoreTone('internal',next);
     }
   };
 
+  const selectAudioEngine=async(mode:TrackEngine,voiceIndex?:number)=>{
+    if(isTauri()){
+      if(mode==='external'){setTrackError('External MIDI is not supported by the native 12-track graph.');return;}
+      if(voicePending.current.size||switchingEngineRef.current||!voicesRef.current.length||(mode===deckRef.current[activeTrackRef.current]?.engine&&voiceIndex===undefined))return;
+      if(nativeStarting.current||recordPreparing.current||nativePlaying.current.size||loopsRef.current.some(l=>l.isRunning()||l.isRecording())||voicesRef.current.some(v=>v.starting)){setTrackError('Stop playback and recording before changing engines.');return;}
+      const id=activeTrackRef.current;switchingEngineRef.current=true;setSurgeBusy(true);setSurgeError(null);setTrackError(null);
+      try{
+        voicesRef.current.forEach((_,i)=>stopTrackNotes(i));
+        await Promise.all(voicesRef.current.flatMap(v=>[v.synth.ready(),v.surge.flush()]));
+        const withVoice=(d:TrackData):TrackData=>({...d,engine:mode,tone:voiceIndex===undefined?d.tone:{...d.tone,...(mode==='surge'?{surgePreset:voiceIndex}:mode==='internal'?{internalPreset:voiceIndex}:{dexedPreset:voiceIndex})}});
+        const next=deckRef.current.map((d,i)=>i===id?withVoice(d):d);
+        const prepared=await prepareNativeLayout(next);
+        // Native graph owns the new configuration. Invalidate old wrappers
+        // without sending old-graph commands into the replacement.
+        voicesRef.current.forEach((v,i)=>{
+          const d=next[i];const idx=nativeInternalPreset(d.tone.internalPreset);
+          v.synth=new NativeInternalLayer(i,d.engine==='internal',message=>setTrackError('Native Internal '+(i+1)+': '+message));
+          const internalTone={...nativeInternalDefaults(idx),...d.tone.patches.internal[String(idx)]};v.synth.adoptPrepared(idx,internalTone);
+          v.surge.adoptPrepared(prepared,i);v.liveTone=isAU(d.engine)?{...v.surge.presetDefaults(v.surge.index()),...d.tone.patches[d.engine][String(v.surge.index())]}:internalTone;v.mixKey=undefined;
+        });
+        // Preserve current mix/harmony edits while the candidate was preparing.
+        const committed=deckRef.current.map((d,i)=>i===id?withVoice(d):d);
+        const before=historyBefore();deckRef.current=committed;setDeck(committed);historyAfter(before,"Voice / engine");toneSettingsRef.current=committed[id].tone;setToneSettings(committed[id].tone);if(!saveDeck(committed,harmonyRef.current))setTrackError('Engine changed but unable to save deck.');
+        const v=voicesRef.current[id];synthRef.current=v.synth;surgeRef.current=v.surge;surgeModeRef.current=isAU(mode);setAudioLayerMode(mode);setSurgeNames(v.surge.names());setSurgePreset(v.surge.index());setInternalPresetIndex(v.synth.getCurrentPresetIndex());liveToneRef.current=v.liveTone;setLiveTone(v.liveTone);setCurrentFilter(v.liveTone.cutoff);setAdsrDebug(v.synth.getCurrentAdsr());applyTrackMix();
+      }catch(e){setTrackError('Engine unchanged: '+String(e));applyTrackMix();}
+      finally{switchingEngineRef.current=false;setSurgeBusy(false);applyTrackMix();}return;
+    }
+    if(mode==='dexed'){setTrackError('Dexed requires the native macOS AU host.');return;}
+    if(import.meta.env.PROD&&mode!==audioLayerMode){setTrackError('Native Internal preview: engine switching disabled');return;}
+    stereoBusRef.current?.resume();
+    if(switchingEngineRef.current || voicesRef.current[activeTrackRef.current]?.starting || mode===audioLayerMode)return;
+    const id=activeTrackRef.current;
+    if(mode==='external'&&(id!==0||loopsRef.current.some((l,i)=>i!==id&&l.isRunning()))){setTrackError('External MIDI is single-track in this preview; use Internal or Surge for Overdub.');return;}
+    switchingEngineRef.current=true;setSurgeBusy(true);setSurgeError(null);
+    const startup=mode==='surge'?new StartupTiming('surge'):null;
+    startup?.begin('engine_switch');
+    arpRef.current?.setPulseNote(null);arpRef.current?.stop();
+    synthRef.current?.releaseNote();synthRef.current?.setMasterOutput?.(masterOutput,true);externalMidiRef.current?.stopAll();surgeRef.current?.panic();
+    try{
+      if(mode==='surge'){
+        if(!surgeRef.current)throw Error('Surge host is unavailable');
+        startup?.begin('host_ready');
+        const preferred=toneSettingsRef.current.surgePreset;
+        const mix=currentMix()[id];const names=await surgeRef.current.start(mix.level,mix.muted,preferred,toneSettingsRef.current.patches.surge[String(preferred)]??{});
+        if(stereoBusRef.current&&stereoBusRef.current.context.state==='running')await surgeRef.current.readyForPlay();
+        startup?.finish(true);
+        setSurgeNames(names);const idx=surgeRef.current.index();setSurgePreset(idx);updateToneSettings(s=>({...s,surgePreset:idx}));restoreTone('surge',idx);surgeModeRef.current=true;
+      }else{
+        if(surgeRef.current?.isActive()||surgeModeRef.current)await surgeRef.current?.stop();
+        surgeModeRef.current=false;if(mode==='internal')restoreTone('internal',toneSettingsRef.current.internalPreset);
+      }
+      changeTrackData(id,{engine:mode});voicesRef.current[id].mixKey=undefined;setAudioLayerMode(mode);applyTrackMix();
+    }catch(e){startup?.finish(false);setSurgeError(String(e));if(audioLayerMode==="internal")synthRef.current?.setMasterOutput?.(masterOutput,masterMuted);}
+    finally{switchingEngineRef.current=false;setSurgeBusy(false);applyTrackMix();}
+  };
+
+  async function ensureTrackVoice(id:number){
+    const v=voicesRef.current[id],d=deckRef.current[id];if(!v||!isAU(d.engine))return;
+    if(v.surge.isActive()){if(stereoBusRef.current?.context.state==='running'){try{await v.surge.readyForPlay();return;}catch{await v.surge.stop();}}else return;}
+    if(v.starting){if(activeTrackRef.current===id)setSurgeBusy(true);return v.starting;}
+    const active=activeTrackRef.current===id;if(active)setSurgeBusy(true);
+    v.starting=(async()=>{
+      try{
+        const engine=d.engine as 'surge'|'dexed',preset=engine==='dexed'?d.tone.dexedPreset:d.tone.surgePreset,patch=d.tone.patches[engine][String(preset)]??{};
+        let names=await v.surge.start(0,true,preset,patch);
+        if(stereoBusRef.current?.context.state==='running'){
+          try{await v.surge.readyForPlay();}catch{
+            await v.surge.stop();names=await v.surge.start(0,true,preset,patch);await v.surge.readyForPlay();
+          }
+        }
+        setTrackError(prev=>prev?.startsWith('Track '+(id+1)+':')||prev?.startsWith('Track '+(id+1)+' Surge:')?null:prev);if(activeTrackRef.current===id)setSurgeError(null);
+        v.liveTone={...v.surge.presetDefaults(v.surge.index()),...d.tone.patches[engine][String(v.surge.index())]};v.mixKey=undefined;
+        if(activeTrackRef.current===id){setSurgeNames(names);setSurgePreset(v.surge.index());liveToneRef.current=v.liveTone;setLiveTone(v.liveTone);}
+      }catch(e){await v.surge.stop();setTrackError('Track '+(id+1)+' Surge: '+String(e));throw e;}
+      finally{v.starting=undefined;if(activeTrackRef.current===id)setSurgeBusy(false);applyTrackMix();}
+    })();
+    return v.starting;
+  }
+  const selectTrack=async(id:number)=>{
+    const prev=activeTrackRef.current;if(id===prev||switchingEngineRef.current||!voicesRef.current[id])return;
+    if(deckRef.current[prev].engine==='external'&&loopsRef.current[prev].isRunning()){setTrackError('Stop the external MIDI track before switching tracks.');return;}
+    if(loopsRef.current[prev].isRecording())finishRecording(prev);
+    endLiveTakeover(prev);
+    const old=voicesRef.current[prev];old.liveTone=liveToneRef.current;old.hold=toneOpenRef.current;old.mode=playModeRef.current;
+    if(!loopsRef.current[prev].isRunning())stopTrackNotes(prev);
+    const v=voicesRef.current[id],data=deckRef.current[id];v.retries=0;v.retryAt=0;
+    activeTrackRef.current=id;setActiveTrack(id);setTrackError(null);
+    synthRef.current=v.synth;surgeRef.current=v.surge;arpRef.current=v.arp;loopRef.current=loopsRef.current[id];
+    toneSettingsRef.current={...data.tone,leftNotes:isLeftHandNotesRef.current};setToneSettings(toneSettingsRef.current);
+    arpSettingsRef.current=data.arp;setArpSettings(data.arp);setEffectiveArpRate(resolveArpRate(data.arp,0));setArpGrooveDebug({gate:data.arp.gate,swing:data.arp.swing});
+    liveToneRef.current=v.liveTone;setLiveTone(v.liveTone);toneOpenRef.current=v.hold;setToneOpen(v.hold);
+    playModeRef.current=v.mode;setPlayMode(v.mode);setInternalPresetIndex(data.tone.internalPreset);
+    setSurgeNames(v.surge.names());setSurgePreset(data.engine==='dexed'?data.tone.dexedPreset:data.tone.surgePreset);setSurgeError(null);setCurrentFilter(v.liveTone.cutoff);
+    publishTrackNote(id,v.note);surgeModeRef.current=isAU(data.engine);setAudioLayerMode(data.engine);previewUntilRef.current=0;
+    applyTrackMix();try{await ensureTrackVoice(id);}catch{}
+  };
+  const changeTrackMix=(patch:Partial<Pick<TrackData,'level'|'muted'|'solo'>>)=>{const id=activeTrackRef.current;if(patch.level!==undefined)mixerAutomationChange(id,'level',patch.level);if(patch.muted!==undefined)mixerAutomationChange(id,'muted',+patch.muted);if(patch.solo!==undefined){changeTrackData(id,{solo:patch.solo});applyTrackMix();}};
+  const nativeConfig=(id:number)=>{
+    const d=deckRef.current[id],loop=loopsRef.current[id],snap=loop.snapshot();
+    const source=d.sequence??recordSeed.current.get(id);if(!source)return null;
+    const length=snap.pendingLength??snap.length;
+    const pattern=source.length===length?source:{version:1 as const,length,frames:[...source.frames.filter(f=>f.t<length),...(source.length<length?[{t:source.length,notes:null,fx:null}]:[])]};
+    const targetHarmony=trackHarmony(harmonyRef.current,id);
+    const controls={key:targetHarmony.camelot,scale:targetHarmony.scale,octave:d.tone.octave,range:d.tone.range,bpm:currentBPMRef.current||120,arp:d.arp,seed:id+1};
+    return {pattern,source,controls,harmony:targetHarmony,harmonySignature:harmonySignature(targetHarmony),signature:JSON.stringify({length,...controls})};
+  };
+  const nativeSend=(command:Record<string,unknown>)=>invoke<{ok:boolean;frame?:number}>('pulse_transport_action',{command});
+  const nativeStop=(id:number)=>{
+    const a=nativePlaying.current.get(id);if(!a)return;
+    endLiveTakeover(id,false);pendingPunch.current.delete(id);recordSeed.current.delete(id);nativePlaying.current.delete(id);loopsRef.current[id]?.setNativePlayback(false);
+    void nativeSend({op:'transport_stop',track:id,epoch:a.epoch}).catch(e=>setTrackError('Native Stop: '+e));
+    if(!nativePlaying.current.size){clearCountIn();restartAutoPlayback(null);nativeSessionOrigin.current=null;nativeTempo.current=null;if(autoTake.current)finishAutoTake();}
+  };
+  const nativeStart=async(ids:number[],recordId?:number)=>{
+    if(!isTauri())return;
+    if(switchingEngineRef.current)throw Error('Engine is changing; wait before playback');
+    if(nativeStarting.current)throw Error('Native transport is starting');
+    nativeStarting.current=true;const startGeneration=++nativeStartGeneration.current;
+    const started:number[]=[];
+    nativeStartingLanes.current=new Set(ids.filter(id=>!nativePlaying.current.has(id)));
+    try{
+      // Flush existing free-play notes before handing this lane to the native
+      // clock. Camera frames cannot enqueue another direct note during handoff.
+      for(const id of nativeStartingLanes.current)stopTrackNotes(id);
+      await Promise.all([...nativeStartingLanes.current].flatMap(id=>[voicesRef.current[id].synth.ready(),voicesRef.current[id].surge.flush()]));
+      // Cold Mix Play: build every plan first, then send exactly one native
+      // transaction. The host chooses its common sample origin AFTER staging.
+      if(nativeSessionOrigin.current===null&&recordId===undefined){
+        const candidates=ids.flatMap(id=>{if(nativePlaying.current.has(id))return [];const d=nativeConfig(id);if(!d)return [];if(deckRef.current[id].engine==='external')throw Error('External MIDI not supported by native clock preview');return [{id,d,plan:planRelativeCycle(d.pattern,d.controls),epoch:++nativeEpoch.current}];});
+        if(!candidates.length)return;
+        const autoPlay=!!timelineRef.current&&autoEnabled.current&&!autoTake.current;
+        if(autoPlay){applyTrackMix();await autoDrain.current;if(autoSentRevision.current!==autoRevision.current)throw Error('Mixer automation preflight failed');}
+        if(startGeneration!==nativeStartGeneration.current)throw Error('Native start canceled');
+        const result=await invoke<{ok:boolean;frame:number;armedFrame:number;countInFrames:number;rate:number;tracks:number[]}>('pulse_transport_action',{command:{op:'transport_batch_start',countIn:countInRef.current,autoPlay,plans:candidates.map(({id,epoch,plan})=>({track:id,epoch,...plan}))}});
+        const valid=result.ok&&result.rate===48000&&Number.isFinite(result.frame)&&Number.isFinite(result.armedFrame)&&result.frame>=result.armedFrame&&Array.isArray(result.tracks)&&result.tracks.length===candidates.length&&candidates.every(c=>result.tracks.includes(c.id));
+        if(!valid||startGeneration!==nativeStartGeneration.current){await Promise.all(candidates.map(c=>nativeSend({op:'transport_stop',track:c.id,epoch:c.epoch}).catch(()=>{})));throw Error(valid?'Native start canceled':'Native batch acknowledgement invalid');}
+        const origin=result.frame,bpm=candidates[0].plan.bpm;
+        nativeSessionOrigin.current=origin;nativeTempo.current={frame:origin,step:0,bpm,pendingUntil:0};if(autoTake.current)autoTake.current.start(origin);restartAutoPlayback(origin);
+        if(result.countInFrames>0){countInTarget.current={start:origin,frames:result.countInFrames};setCountInBeat(4);}else clearCountIn();
+        for(const {id,d,plan,epoch} of candidates){
+          nativePlaying.current.set(id,{epoch,firstEpoch:epoch,signature:d.signature,pattern:d.source,busy:false,harmonySignature:d.harmonySignature,audibleHarmony:d.harmony,sentHarmonies:new Map([[epoch,d.harmony]])});
+          loopsRef.current[id].setNativePlayback(true);loopsRef.current[id].seedNativePhase(0,0,plan.bpm,performance.now()+Math.max(0,(origin-result.armedFrame)/48));started.push(id);
+        }
+        return;
+      }
+      const c=await nativeSend({op:'transport_clock'});if(startGeneration!==nativeStartGeneration.current)throw Error('Native start canceled');if(typeof c.frame!=='number')throw Error('No native sample clock');
+      const fresh=nativeSessionOrigin.current===null,origin=nativeSessionOrigin.current??c.frame+12288;
+      if(fresh){nativeSessionOrigin.current=origin;if(autoTake.current)autoTake.current.start(origin);restartAutoPlayback(origin);nativeTempo.current={frame:origin,step:0,bpm:currentBPMRef.current||120,pendingUntil:0};}
+      for(const id of ids){
+        if(nativePlaying.current.has(id))continue;
+        const d=nativeConfig(id);if(!d)continue;
+        if(deckRef.current[id].engine==='external')throw Error('External MIDI not supported by native clock preview');
+        const plan=planRelativeCycle(d.pattern,d.controls);
+        const clock=nativeTempo.current??{frame:origin,step:0,bpm:plan.bpm,pendingUntil:0};
+        // A new lane joins at its next cycle boundary on the common musical grid.
+        const relative=clock.step+Math.max(0,(c.frame+12288-clock.frame)*clock.bpm/720000);
+        const targetStep=id===recordId?Math.ceil(relative):Math.ceil(relative/plan.length)*plan.length;
+        const startFrame=fresh?origin:Math.round(clock.frame+(targetStep-clock.step)*720000/clock.bpm);
+        const epoch=++nativeEpoch.current;
+        const initialPhase=!fresh&&id===recordId?targetStep%plan.length:0;
+        await nativeSend({op:'transport_plan',track:id,epoch,startFrame,initialPhase,...plan});
+        if(startGeneration!==nativeStartGeneration.current){await nativeSend({op:'transport_stop',track:id,epoch});throw Error('Native start canceled');}
+        nativePlaying.current.set(id,{epoch,firstEpoch:epoch,signature:d.signature,pattern:d.source,busy:false,harmonySignature:d.harmonySignature,audibleHarmony:d.harmony,sentHarmonies:new Map([[epoch,d.harmony]])});
+        loopsRef.current[id].setNativePlayback(true);loopsRef.current[id].seedNativePhase(initialPhase,0,plan.bpm,performance.now()+Math.max(0,(startFrame-c.frame)/48));started.push(id);
+      }
+    }catch(e){started.forEach(nativeStop);throw e;}finally{nativeStartingLanes.current.clear();nativeStarting.current=false;}
+  };
+  const refreshNativePlans=()=>{
+    const clock=nativeTempo.current,bpm=currentBPMRef.current||120;
+    if(nativeStarting.current||countInTarget.current||nativeTempoBusy.current||nativeHarmonyBusy.current||!nativePlaying.current.size)return;
+    if(clock&&performance.now()<clock.pendingUntil)return;
+    if(clock&&clock.bpm!==bpm){
+      nativeTempoBusy.current=true;
+      void (async()=>{
+        const now=await nativeSend({op:'transport_clock'});if(typeof now.frame!=='number')throw Error('No native sample clock');
+        if(nativeTempo.current!==clock||!nativePlaying.current.size)return;
+        const step=clock.step+Math.ceil(Math.max(0,(now.frame+24000-clock.frame)*clock.bpm/720000));
+        const at=Math.round(clock.frame+(step-clock.step)*720000/clock.bpm);
+        for(const [id,a] of nativePlaying.current){
+          const d=nativeConfig(id);if(!d)continue;
+          const plan=planRelativeCycle(d.pattern,{...d.controls,bpm}),epoch=++nativeEpoch.current;
+          a.epoch=epoch;a.busy=true;a.sentHarmonies.set(epoch,d.harmony);
+          await nativeSend({op:'transport_plan',track:id,epoch,startFrame:at,...plan});
+          if(nativePlaying.current.get(id)!==a)continue;
+          a.signature=JSON.stringify({length:d.pattern.length,...d.controls,bpm});a.pattern=d.source;a.busy=false;
+          a.harmonySignature=d.harmonySignature;if(harmonySignature(a.audibleHarmony)!==d.harmonySignature||a.pendingHarmony)a.pendingHarmony={epoch,harmony:d.harmony};if(pendingPunch.current.get(id)===null)pendingPunch.current.set(id,epoch);
+        }
+        if(nativeTempo.current===clock)nativeTempo.current={frame:at,step,bpm,pendingUntil:performance.now()+Math.max(0,(at-now.frame)/48)+100};
+      })().catch(e=>{setTrackError('Native tempo update failed; playback stopped: '+e);stopDeck();}).finally(()=>{nativeTempoBusy.current=false;});
+      return;
+    }
+    // Schedule every affected harmony change at the SAME future beat. The
+    // local loop lengths may differ; a cycle-boundary swap per lane would
+    // otherwise leave different keys sounding for several measures.
+    const changed=[...nativePlaying.current].filter(([id,a])=>nativeConfig(id)?.harmonySignature!==a.harmonySignature);
+    if(changed.length&&clock){
+      if(changed.some(([,a])=>a.busy))return;
+      nativeHarmonyBusy.current=true;
+      void (async()=>{
+        const now=await nativeSend({op:'transport_clock'});if(typeof now.frame!=='number')throw Error('Native harmony clock unavailable');
+        if(nativeTempo.current!==clock)return;
+        const batch=changed.flatMap(([id,a])=>{
+          const d=nativeConfig(id);return nativePlaying.current.get(id)===a&&d&&d.harmonySignature!==a.harmonySignature?[{id,a,d,plan:planRelativeCycle(d.pattern,d.controls)}]:[];
+        });
+        const at=nextHarmonyBoundary(clock,now.frame,Math.max(12000,batch.length*2400));
+        for(const {id,a,d,plan} of batch){
+          if(nativePlaying.current.get(id)!==a)continue;
+          const epoch=++nativeEpoch.current;
+          a.epoch=epoch;a.busy=true;a.sentHarmonies.set(epoch,d.harmony);
+          await nativeSend({op:'transport_plan',track:id,epoch,startFrame:at,...plan});
+          if(nativePlaying.current.get(id)!==a)continue;
+          a.signature=d.signature;a.pattern=d.source;a.harmonySignature=d.harmonySignature;
+          a.pendingHarmony={epoch,harmony:d.harmony};a.busy=false;
+          if(pendingPunch.current.get(id)===null)pendingPunch.current.set(id,epoch);
+        }
+      })().catch(e=>{setTrackError('Native harmony update failed; playback stopped: '+e);stopDeck();}).finally(()=>{nativeHarmonyBusy.current=false;});
+      return;
+    }
+    for(const [id,a] of nativePlaying.current){
+      if(a.busy||a.pendingHarmony)continue;
+      const d=nativeConfig(id),punch=pendingPunch.current.get(id)===null;
+      if(!d||!punch&&a.pattern===d.source&&a.signature===d.signature)continue;
+      const plan=planRelativeCycle(d.pattern,d.controls),epoch=++nativeEpoch.current;
+      a.busy=true;a.epoch=epoch;a.sentHarmonies.set(epoch,d.harmony);
+      void (async()=>{
+        // A recorded replacement is installed at a future render boundary
+        // while maintaining current musical phase, never restart the loop.
+        const clock=punch?await nativeSend({op:'transport_clock'}):null;
+        if(nativePlaying.current.get(id)!==a)return;
+        if(punch&&typeof clock?.frame!=='number')throw Error('Native punch clock unavailable');
+        const startFrame=punch?Math.round(clock!.frame!+2048):0;
+        await nativeSend({op:'transport_plan',track:id,epoch,startFrame,...plan});
+        if(nativePlaying.current.get(id)!==a)return;
+        a.signature=d.signature;a.pattern=d.source;
+        if(punch&&pendingPunch.current.get(id)===null)pendingPunch.current.set(id,epoch);
+      })().catch(e=>setTrackError('Native plan: '+e)).finally(()=>{a.busy=false;});
+    }
+  };
+  const startDeckPlay=async(allowed:()=>boolean=()=>true)=>{
+    if(switchingEngineRef.current||!voicesRef.current.length||deckPlayPreparing.current||nativeStarting.current)return false;
+    deckPlayPreparing.current=true;const requestedGeneration=nativeStartGeneration.current;
+    try{
+      stereoBusRef.current?.resume();
+      const id=activeTrackRef.current,loops=loopsRef.current;voicesRef.current.forEach(v=>{v.retries=0;v.retryAt=0;});
+      if(loops[id]?.isRecording()){finishRecording(id);return true;}
+      const existing=loops.some(l=>l.isRunning());
+      const targets=existing?[id]:deckRef.current.map((_,i)=>i);
+      const lanes=targets.filter(i=>deckRef.current[i].sequence);if(!lanes.length)return false;
+      try{await Promise.all(lanes.map(ensureTrackVoice));await Promise.all(lanes.map(i=>voicesRef.current[i].synth.ready()));await Promise.all(lanes.filter(i=>isAU(deckRef.current[i].engine)).map(i=>voicesRef.current[i]?.surge.readyForPlay()));}catch(e){setTrackError(String(e));return false;}
+      // Stop / cancel before the native submission must defeat pending preflight.
+      if(requestedGeneration!==nativeStartGeneration.current||!allowed())return false;
+      try{await nativeStart(targets.filter(i=>deckRef.current[i].sequence&&!loops[i].isRunning()));}catch(e){setTrackError(String(e));return false;}
+      if(!existing)sharedRef.current?.reset();
+      for(const i of targets)if(deckRef.current[i].sequence&&!loops[i].isRunning())loops[i].startPlay(true);
+      applyTrackMix();return true;
+    }finally{deckPlayPreparing.current=false;if(!nativePlaying.current.size&&autoTake.current?.origin===null&&!loopsRef.current.some(l=>l.isRunning()))finishAutoTake(true);}
+  };
+  const toggleMixerRecord=()=>{
+    if(autoTake.current){finishAutoTake();return;}
+    if(switchingEngineRef.current||!isReady||!voicesRef.current.length)return;
+    const stopped=!nativePlaying.current.size&&!nativeStarting.current&&!deckPlayPreparing.current&&!recordPreparing.current&&!loopsRef.current.some(l=>l.isRunning()||l.isRecording());
+    if(stopped&&!deckRef.current.some(t=>t.sequence)){setTrackError('Record at least one pattern before starting mixer automation.');return;}
+    const take=new GlobalAutomationTake();autoTake.current=take;
+    if(nativePlaying.current.size&&nativeFrame()!==undefined)take.start(Math.max(nativeFrame()!,nativeSessionOrigin.current??0));
+    autoKey.current='';applyTrackMix();
+    if(stopped)void startDeckPlay(()=>autoTake.current===take).then(ok=>{if(!ok&&autoTake.current===take&&!nativePlaying.current.size)finishAutoTake(true);});
+  };
+  const finishRecording=(id:number,stopping=false)=>{
+    const loop=loopsRef.current[id];if(!loop?.isRecording())return;
+    if(stopping){loop.stop();return;}
+    if(nativePlaying.current.has(id))pendingPunch.current.set(id,null);
+    loop.startPlay(true);applyTrackMix();
+  };
+  const startDeckRecord=async()=>{
+    stereoBusRef.current?.resume();
+    const id=activeTrackRef.current,loop=loopsRef.current[id];if(!loop||recordPreparing.current||switchingEngineRef.current)return;
+    if(loop.isRecording()){finishRecording(id);return;}
+    if(pendingPunch.current.has(id)||loop.snapshot().pendingLength!==undefined){setTrackError('Wait for the pending length/recorded plan to reach the native clock');return;}
+    const initial=()=>captureRoles(physicalGestureRef.current,isLeftHandNotesRef.current,toneOpenRef.current);
+    const begin=()=>{
+      loop.startRecord(initial(),true);
+      if(nativePlaying.current.has(id)&&!liveTakeover.current.has(id)){
+        liveTakeover.current.set(id,{misses:0,last:''});setLiveTrack(id);sendLive(id,1);
+        handleGesture(physicalGestureRef.current,false,id);
+      }
+      applyTrackMix();
+    };
+    // No awaiting, no stop or note retrigger while auditioning a playing lane.
+    if(nativePlaying.current.has(id)){begin();return;}
+    const existing=loopsRef.current.some(l=>l.isRunning());
+    const others=existing?[]:deckRef.current.map((t,i)=>i!==id&&t.sequence?i:-1).filter(i=>i>=0);
+    recordPreparing.current=true;
+    const startGeneration=nativeStartGeneration.current;
+    try{
+      const lanes=[id,...others];
+      await Promise.all(lanes.map(ensureTrackVoice));
+      await Promise.all(lanes.map(i=>voicesRef.current[i].synth.ready()));
+      await Promise.all(lanes.filter(i=>isAU(deckRef.current[i].engine)).map(i=>voicesRef.current[i]?.surge.readyForPlay()));
+      if(startGeneration!==nativeStartGeneration.current||id!==activeTrackRef.current)return;
+      if(isTauri()){
+        if(!deckRef.current[id].sequence)recordSeed.current.set(id,{version:1,length:loop.snapshot().length,frames:[]});
+        await nativeStart(lanes,id);
+      }
+      if(id!==activeTrackRef.current){nativeStop(id);return;}
+      if(!existing)sharedRef.current?.reset();
+      for(const i of others)loopsRef.current[i].startPlay(true);
+      begin();
+    }catch(e){recordSeed.current.delete(id);setTrackError(String(e));}finally{recordPreparing.current=false;}
+  };
+  const stopDeck=()=>{if(switchingEngineRef.current)return;clearCountIn();if(autoTake.current)finishAutoTake();restartAutoPlayback(null);setTrackError(current=>current==='Stop playback before changing the Dexed voice.'?null:current);nativeStartGeneration.current++;loopsRef.current.forEach((l,id)=>{if(l.isRecording())finishRecording(id,true);});[...nativePlaying.current.keys()].forEach(nativeStop);loopsRef.current.forEach(l=>l.stop());voicesRef.current.forEach((_,i)=>stopTrackNotes(i));applyTrackMix();};
+  const openMixer=()=>{void invoke('open_mixer').catch(e=>setTrackError(String(e)));};
+  const openVoice=()=>{void invoke('open_voice').catch(e=>setTrackError(String(e)));};
+  const playMixerTrack=async(id:number)=>{
+    const loop=loopsRef.current[id];if(!loop||loop.isRunning()||!deckRef.current[id]?.sequence||switchingEngineRef.current)return;
+    if(deckRef.current[id].engine==='external'){setTrackError('External MIDI is single-track.');return;}
+    stereoBusRef.current?.resume();
+    try{await ensureTrackVoice(id);if(isAU(deckRef.current[id].engine))await voicesRef.current[id]?.surge.readyForPlay();}catch(e){setTrackError(String(e));return;}
+    try{await nativeStart([id]);}catch(e){setTrackError(String(e));return;}
+    if(!loopsRef.current.some(l=>l.isRunning()))sharedRef.current?.reset();
+    loop.startPlay(true);applyTrackMix();
+  };
+  type LiveVoiceInfo={ok:boolean;serial:number;voice:number;pending:number;toneDefaults?:Partial<ToneValues>;queued?:number};
+  const reconcileVoice=(id:number,result:LiveVoiceInfo)=>{
+    const d=deckRef.current[id],v=voicesRef.current[id];if(!d||!v||d.engine!=='surge'||!result.ok||!Number.isInteger(result.voice)||!v.surge.name(result.voice))return;
+    if(result.voice!==d.tone.surgePreset){
+      v.surge.adoptLiveVoice(result.voice,result.toneDefaults??{});
+      const tone={...d.tone,surgePreset:result.voice};const values={...v.surge.presetDefaults(result.voice),...tone.patches.surge[String(result.voice)]};
+      changeTrackData(id,{tone});v.liveTone=values;v.fxAt=0;
+      if(id===activeTrackRef.current){toneSettingsRef.current=tone;setToneSettings(tone);setSurgePreset(result.voice);liveToneRef.current=values;setLiveTone(values);setCurrentFilter(values.cutoff);}
+      if(!saveDeck(deckRef.current,harmonyRef.current))setTrackError('Voice changed but unable to save deck.');
+    }
+  };
+  const queueLiveVoice=async(id:number,index:number)=>{
+    if(voicePending.current.get(id)?.preparing||!nativePlaying.current.has(id)||!voicesRef.current[id]?.surge.supportsLiveVoice())return;
+    const serial=++voiceSerial.current;const item={index,serial,preparing:true};voicePending.current.set(id,item);publishVoicePending(n=>n+1);setTrackError(null);
+    try{
+      const result=await invoke<LiveVoiceInfo>('pulse_transport_action',{command:{op:'voice_prepare',track:id,index,serial,patch:deckRef.current[id].tone.patches.surge[String(index)]??{}}});
+      if(voicePending.current.get(id)!==item)return;reconcileVoice(id,result);item.preparing=false;
+      if(result.pending!==serial)voicePending.current.delete(id);publishVoicePending(n=>n+1);
+    }catch(e){if(voicePending.current.get(id)===item){try{const result=await invoke<LiveVoiceInfo>('pulse_transport_action',{command:{op:'voice_status',track:id}});reconcileVoice(id,result);}catch{}voicePending.current.delete(id);publishVoicePending(n=>n+1);setTrackError('Voice request failed: '+String(e));}}
+  };
+  const cancelLiveVoice=async(id:number)=>{
+    const item=voicePending.current.get(id);if(!item||item.preparing)return;item.preparing=true;publishVoicePending(n=>n+1);
+    try{const result=await invoke<LiveVoiceInfo>('pulse_transport_action',{command:{op:'voice_cancel',track:id}});if(voicePending.current.get(id)===item){reconcileVoice(id,result);voicePending.current.delete(id);publishVoicePending(n=>n+1);}}
+    catch(e){item.preparing=false;publishVoicePending(n=>n+1);setTrackError('Unable to cancel voice: '+String(e));}
+  };
+  const pollLiveVoices=async()=>{
+    if(voicePolling.current||!voicePending.current.size)return;voicePolling.current=true;
+    try{for(const [id,item] of voicePending.current){if(item.preparing)continue;
+      try{const result=await invoke<LiveVoiceInfo>('pulse_transport_action',{command:{op:'voice_status',track:id}});if(voicePending.current.get(id)!==item||item.preparing)continue;reconcileVoice(id,result);if(result.pending!==item.serial){voicePending.current.delete(id);publishVoicePending(n=>n+1);}}
+      catch(e){if(voicePending.current.get(id)===item){voicePending.current.delete(id);publishVoicePending(n=>n+1);setTrackError('Voice status: '+String(e));}}
+    }}finally{voicePolling.current=false;}
+  };
+  const voiceState=():VoiceSnapshot=>{
+    const track=activeTrackRef.current,d=deckRef.current[track],v=voicesRef.current[track];
+    const engine=d.engine,current=engine==='surge'?d.tone.surgePreset:engine==='dexed'?d.tone.dexedPreset:d.tone.internalPreset;
+    const entries=engine==='external'?[]:isAU(engine)?(v?.surge.voiceCatalog()??[]):(v?.synth.getPresetNames()??internalPresetNames).map((name,index)=>({index,id:'internal:'+index,name,category:'Internal',bank:'PULSE'}));
+    const pending=voicePending.current.get(track);return {track,engine,current,entries,liveSwitch:engine==='surge'&&nativePlaying.current.has(track)&&!!v?.surge.supportsLiveVoice(),pending:pending?.index??null,busy:switchingEngineRef.current||surgeBusy||!!pending?.preparing,playing:Boolean(nativeStarting.current||recordPreparing.current||nativePlaying.current.size||loopsRef.current.some(l=>l.isRunning()||l.isRecording())),error:trackError};
+  };
+  voiceBridge.current={
+    key:()=>{const track=activeTrackRef.current,d=deckRef.current[track],v=voicesRef.current[track];return JSON.stringify([track,d.engine,d.tone.surgePreset,d.tone.dexedPreset,d.tone.internalPreset,v?.surge.catalogSize(),v?.synth.getPresetNames().length,switchingEngineRef.current,surgeBusy,nativePlaying.current.size,voicePending.current.get(track),Boolean(nativeStarting.current||recordPreparing.current||loopsRef.current.some(l=>l.isRunning()||l.isRecording())),trackError]);},
+    snapshot:voiceState,
+    dispatch:c=>{
+      if(c.op==='ready'){voiceConnected.current=true;return;}
+      if(c.op==='track'){void selectTrack(c.track);return;}
+      if(c.op==='stop'){stopDeck();return;}
+      if(c.op==='cancel'){void cancelLiveVoice(c.track);return;}
+      if(c.op==='engine'){const state=voiceState();if(!state.playing&&!state.busy&&state.track===c.track&&state.engine!==c.engine){setAutoInternalPresetEnabled(false);void selectAudioEngine(c.engine);}return;}
+      if(c.op==='choose'){const state=voiceState();if(state.busy||state.track!==c.track||state.engine!==c.engine||!state.entries.some(e=>e.index===c.index&&e.id===c.id&&!requiresAudioInput(e)))return;
+        if(state.playing){if(state.liveSwitch){if(c.index===state.current||c.index===state.pending)void cancelLiveVoice(c.track);else void queueLiveVoice(c.track,c.index);}return;}
+        if(state.current===c.index)return;setAutoInternalPresetEnabled(false);void selectAudioEngine(c.engine,c.index);return;}
+    }
+  };
+  useEffect(()=>{
+    if(!isTauri())return;
+    let alive=true,previous='',sending=false;
+    const transmit=(force=false)=>{if(!alive||!voiceConnected.current||sending||!voiceBridge.current)return;const key=voiceBridge.current.key();if(!force&&key===previous)return;previous=key;sending=true;void emitTo('voice','pulse-voice-state',voiceBridge.current.snapshot()).catch(()=>{voiceConnected.current=false;previous='';}).finally(()=>{sending=false;});};
+    const listeners=[listen('pulse-voice-command',e=>{if(!alive)return;const c=parseVoiceCommand(e.payload);if(c){voiceBridge.current?.dispatch(c);transmit(c.op==='ready');}}),listen('pulse-voice-closed',()=>{voiceConnected.current=false;previous='';})];
+    const timer=setInterval(()=>{void pollLiveVoices();transmit()},180);
+    return()=>{alive=false;clearInterval(timer);listeners.forEach(p=>void p.then(fn=>fn()));};
+  },[]);
+  mixerBridge.current={
+    snapshot:()=>{
+      return {tracks:deckRef.current.map((d,id)=>{
+        const loop=loopsRef.current[id]?.snapshot()??idleSnapshot(d);
+        const name=d.engine==='dexed'?voicesRef.current[id]?.surge.name(d.tone.dexedPreset):d.engine==='surge'?(voicesRef.current[id]?.surge.name(d.tone.surgePreset)??['Silk Lead','Ladder Bass','Slow Bloom','Glass Pluck','FM Glimmer'][d.tone.surgePreset]):(voicesRef.current[id]?.synth.getPresetNames()??internalPresetNames)[d.tone.internalPreset];
+        const mixRead=autoReadValues(id),reading=autoPosition()!==null;
+        return {id,autoRead:reading?AUTO_PARAMS.filter(k=>!!timelineRef.current?.tracks[id]?.[k]):[],name:d.engine==='external'?'External MIDI':name??'Voice',engine:d.engine,...mixRead,solo:d.solo,mode:loop.mode,saved:!!d.sequence,length:loop.length,meter:nativeMeter.current?.tracks[id]??null,harmony:harmonyForSound(id),pcm:null};
+      }),transport:deckPlayPreparing.current||nativeStarting.current?'starting':countInTarget.current?'count-in':nativePlaying.current.size||loopsRef.current.some(l=>l.isRunning())?'playing':'stopped',countIn:{enabled:countInRef.current,beat:countInBeat},automation:{armed:!!autoTake.current,enabled:autoEnabled.current,undo:!!autoUndo.current,hasCurves:!!timelineRef.current,legacy:deckRef.current.some(t=>!!t.automation),loop:timelineRef.current?.loop??false,duration:timelineRef.current?.durationFrames??0,position:autoTake.current?autoTake.current.elapsed(nativeFrame()):autoPosition()??0},active:activeTrackRef.current,harmonySelection:{enabled:harmonyRef.current.scope!=='all',ids:harmonyRef.current.group},master:{...masterRef.current,meter:nativeMeter.current?.master??null},nativeRender:nativeMeter.current?.render??null,tracking:isTracking,busy:surgeBusy,error:trackError};
+    },
+    dispatch:c=>{
+      if(c.op==='ready'){mixerConnected.current=true;return;}
+      if(c.op==='select'){void selectTrack(c.id);return;}
+      if(c.op==='hover'){setMixerHover(c.id);return;}
+      if(c.op==='harmonyToggle'){if(harmonyRef.current.scope==='group')commitHarmony(toggleHarmonyGroup(harmonyRef.current,c.id));return;}
+      if(c.op==='level'||c.op==='pan'){mixerAutomationChange(c.id,c.op,c.value);return;}
+      if(c.op==='mute'){mixerAutomationChange(c.id,'muted',+c.value);return;}
+      if(c.op==='solo'){changeTrackData(c.id,{solo:c.value});applyTrackMix();return;}
+      if(c.op==='clearSolo'){const next=deckRef.current.map(d=>({...d,solo:false}));deckRef.current=next;setDeck(next);saveDeck(next);saveDiagnosticMixer(next,masterRef.current);applyTrackMix();return;}
+      if(c.op==='master'){updateMasterOutput(c.value,masterRef.current.muted);return;}
+      if(c.op==='masterMute'){updateMasterOutput(masterRef.current.level,!masterRef.current.muted);return;}
+      if(c.op==='play'){void playMixerTrack(c.id);return;}
+      if(c.op==='stop'){finishRecording(c.id,true);nativeStop(c.id);loopsRef.current[c.id]?.stop();stopTrackNotes(c.id);applyTrackMix();return;}
+      if(c.op==='playAll'){
+        if(!loopsRef.current.some(l=>l.isRunning()))void startDeckPlay();
+        else void Promise.all(deckRef.current.map((_,i)=>playMixerTrack(i)));return;
+      }
+      if(c.op==='stopAll'){stopDeck();return;}
+      if(c.op==='countIn'){toggleCountIn();return;}
+      if(c.op==='record'){toggleMixerRecord();return;}
+      if(c.op==='autoToggle'){if(!autoTake.current){autoEnabled.current=!autoEnabled.current;autoKey.current='';applyTrackMix();}return;}
+      if(c.op==='autoClear'){clearAuto();return;}
+      if(c.op==='autoLoop'){if(timelineRef.current&&!autoTake.current){rememberAuto();saveAutoDocument({...timelineRef.current,loop:!timelineRef.current.loop});applyTrackMix();}return;}
+      if(c.op==='autoUndo'){if(autoTake.current){finishAutoTake(true);return;}const old=autoUndo.current;if(!old)return;autoUndo.current=null;const next=deckRef.current.map((t,i)=>{const {automation:_,...base}=t;return old.legacy[i]?{...base,automation:old.legacy[i]}:base;});saveAutoDocument(old.timeline,next);restartAutoPlayback(nativePlaying.current.size?(nativeSessionOrigin.current??nativeFrame()??null):null);applyTrackMix();return;}
+    }
+  };
+  useEffect(()=>{
+    if(!isTauri())return;
+    let alive=true,sending=false;
+    const transmit=()=>{if(!alive||!mixerConnected.current||sending||!mixerBridge.current)return;sending=true;void emitTo('mixer','pulse-mixer-state',mixerBridge.current.snapshot()).catch(()=>{mixerConnected.current=false;}).finally(()=>{sending=false});};
+    const listeners=[listen('pulse-mixer-command',e=>{if(!alive)return;const c=parseMixerCommand(e.payload);if(c){mixerBridge.current?.dispatch(c);transmit();}}),listen('pulse-mixer-closed',()=>{mixerConnected.current=false;setMixerHover(-1);})];
+    let meterBusy=false;
+    const timer=setInterval(()=>{
+      if(meterBusy)return;
+      meterBusy=true;
+      void invoke<typeof nativeMeter.current>('pulse_native_meters')
+        .then(v=>{if(!alive)return;nativeMeter.current=v;
+          const target=countInTarget.current,frame=v?.clockFrame;if(target&&typeof frame==='number'){if(frame>=target.start)clearCountIn();else setCountInBeat(Math.max(1,Math.min(4,Math.ceil((target.start-frame)/(target.frames/4)))));}
+
+          for(const [id,a] of nativePlaying.current){const p=v?.transport?.[id];if(p&&p.epoch>=a.firstEpoch&&p.length>0){const actualHarmony=a.sentHarmonies.get(p.epoch);
+            if(actualHarmony&&harmonySignature(actualHarmony)!==harmonySignature(a.audibleHarmony)){a.audibleHarmony=actualHarmony;publishHarmonyPhase(n=>n+1);}
+            for(const epoch of a.sentHarmonies.keys())if(epoch<=p.epoch)a.sentHarmonies.delete(epoch);
+            if(a.pendingHarmony&&p.epoch>=a.pendingHarmony.epoch)a.pendingHarmony=undefined;
+            loopsRef.current[id]?.syncNativePhase(p.position,p.cycle,p.length,p.bpm||currentBPMRef.current||120);publishTrackNote(id,p.note>=0?p.note:null);
+            const pending=pendingPunch.current.get(id);
+            if(pending!==undefined&&pending!==null&&p.epoch>=pending){
+              pendingPunch.current.delete(id);
+              const hand=isLeftHandNotesRef.current?physicalGestureRef.current.leftHand:physicalGestureRef.current.rightHand;
+              if(id!==activeTrackRef.current||!hand)endLiveTakeover(id);
+            }}}
+          refreshNativePlans();
+        })
+        .catch(()=>{if(alive)nativeMeter.current=null})
+        .finally(()=>{meterBusy=false;transmit()});
+    },33);
+    return()=>{alive=false;clearInterval(timer);listeners.forEach(p=>void p.then(fn=>fn()));};
+  },[]);
+  // Capture live musical intent, not a stale storage copy. Ratings remain global.
+  const captureProject=(withIds=true):PulseProject=>{
+    const tracks=withIds?structuredClone(deckRef.current):deckRef.current;
+    const ids=tracks.map((d,i)=>{if(!withIds)return null;const index=d.engine==='surge'?d.tone.surgePreset:d.engine==='dexed'?d.tone.dexedPreset:d.tone.internalPreset;return d.engine==='internal'?`internal:${nativeInternalPreset(index)}`:d.engine==='dexed'?`dexed:${index}`:voicesRef.current[i]?.surge.voiceCatalog().find(x=>x.index===index)?.id??null;});
+    return {format:'pulse.project',version:1,...(timelineRef.current?{mixerTimeline:timelineRef.current}:{}),tracks,voiceIds:ids,harmony:structuredClone(harmonyRef.current),master:{...masterRef.current},tempo:{mode:tempoModeRef.current,bpm:clampManualBpm(currentBPMRef.current||manualBpmRef.current||120)},keyMode:keyModeRef.current,scaleMode:scaleModeRef.current,leftNotes:isLeftHandNotesRef.current,activeTrack:activeTrackRef.current};
+  };
+  historyCapture.current=()=>captureProject(false);
+  const coreFingerprint=projectDirtyFingerprint;
+  const markProject=(name:string|null,p:PulseProject|null)=>{const mark=p?coreFingerprint(p):null;projectBaseRef.current=mark;setProjectBaseline(mark);setProjectName(name);};
+  const projectDirty=useMemo(()=>projectBaseline===null||coreFingerprint(captureProject(false))!==projectBaseline,[deck,harmony,masterOutput,masterMuted,tempoMode,currentBPM,keyMode,scaleMode,isLeftHandNotes,projectBaseline,mixerTimeline]);
+  const saveProject=async(saveAs:boolean)=>{
+    if(autoTake.current?.touched||loopsRef.current.some(l=>l.isRecording()))throw Error('Finish recording before saving a project.');
+    const snapshot=validateProject(captureProject());const result=await invoke<{name:string}|null>('project_save',{document:snapshot,saveAs});if(!result)return false;
+    markProject(result.name,snapshot);if(!saveDeck(deckRef.current,harmonyRef.current))setTrackError('Project file saved; unable to update resume cache.');saveDiagnosticMixer(deckRef.current,masterRef.current);return true;
+  };
+  const installProject=async(p:PulseProject,reuseGraph=false)=>{
+    if(nativeStarting.current||recordPreparing.current||nativePlaying.current.size||voicePending.current.size||loopsRef.current.some(l=>l.isRunning()||l.isRecording())||switchingEngineRef.current)throw Error('Stop playback before opening or creating a project.');
+    if(!isReady||voicesRef.current.length!==12)throw Error('Audio host is not ready.');
+    switchingEngineRef.current=true;setSurgeBusy(true);setSurgeError(null);
+    try{
+      voicesRef.current.forEach((_,i)=>stopTrackNotes(i));await Promise.all(voicesRef.current.flatMap(v=>[v.synth.ready(),v.surge.flush()]));
+      const sameGraph=reuseGraph&&JSON.stringify(nativeLayout(p.tracks))===JSON.stringify(nativeLayout(deckRef.current));
+      const prepared=sameGraph?null:await prepareNativeLayout(p.tracks,p.voiceIds); // transactional native candidate
+      if(sameGraph){autoRevision.current++;autoKey.current='';}
+      autoTake.current=null;autoUndo.current=null;autoEnabled.current=true;restartAutoPlayback(null);timelineRef.current=p.mixerTimeline??null;setMixerTimeline(timelineRef.current);deckRef.current=structuredClone(p.tracks);setDeck(deckRef.current);masterRef.current={...p.master};setMasterOutput(p.master.level);setMasterMuted(p.master.muted);
+      commitHarmony(p.harmony,false,false);keyModeRef.current=p.keyMode;setKeyMode(p.keyMode);scaleModeRef.current=p.scaleMode;setScaleMode(p.scaleMode);
+      manualBpmRef.current=p.tempo.bpm;currentBPMRef.current=p.tempo.bpm;tempoModeRef.current=p.tempo.mode;setTempoMode(p.tempo.mode);setCurrentBPM(p.tempo.bpm);
+      isLeftHandNotesRef.current=p.leftNotes;setIsLeftHandNotes(p.leftNotes);trackerRef.current?.setHandMode(p.leftNotes);
+      for(const [i,v] of voicesRef.current.entries()){
+        const d=deckRef.current[i],idx=nativeInternalPreset(d.tone.internalPreset);
+        const defaults={...nativeInternalDefaults(idx),...d.tone.patches.internal[String(idx)]};
+        if(prepared){v.synth=new NativeInternalLayer(i,d.engine==='internal',message=>setTrackError('Native Internal '+(i+1)+': '+message));v.synth.adoptPrepared(idx,defaults);v.surge.adoptPrepared(prepared,i);}v.liveTone=isAU(d.engine)?{...v.surge.presetDefaults(v.surge.index()),...d.tone.patches[d.engine][String(v.surge.index())]}:defaults;
+        v.fxAt=0;v.hold=false;v.mode='normal';v.note=null;v.mixKey=undefined;v.arp.setBpm(p.tempo.bpm,true);v.arp.stop();loopsRef.current[i].loadPattern(d.sequence,d.length);publishTrackNote(i,null);
+      }
+      sharedRef.current?.reset();nativeSessionOrigin.current=null;nativeTempo.current=null;recordSeed.current.clear();pendingPunch.current.clear();
+      const id=p.activeTrack,d=deckRef.current[id],v=voicesRef.current[id];activeTrackRef.current=id;setActiveTrack(id);synthRef.current=v.synth;surgeRef.current=v.surge;arpRef.current=v.arp;loopRef.current=loopsRef.current[id];
+      toneSettingsRef.current=d.tone;setToneSettings(d.tone);arpSettingsRef.current=d.arp;setArpSettings(d.arp);setEffectiveArpRate(resolveArpRate(d.arp,0));setArpGrooveDebug({gate:d.arp.gate,swing:d.arp.swing});setInternalPresetNames(v.synth.getPresetNames());setInternalPresetIndex(v.synth.getCurrentPresetIndex());setSurgeNames(v.surge.names());setSurgePreset(v.surge.index());surgeModeRef.current=isAU(d.engine);setAudioLayerMode(d.engine);liveToneRef.current=v.liveTone;setLiveTone(v.liveTone);setCurrentFilter(v.liveTone.cutoff);setAdsrDebug(v.synth.getCurrentAdsr());toneOpenRef.current=false;setToneOpen(false);playModeRef.current='normal';setPlayMode('normal');
+      if(!saveDeck(deckRef.current,p.harmony,timelineRef.current))setTrackError('Project opened; unable to update resume cache.');saveDiagnosticMixer(deckRef.current,p.master);
+    }finally{switchingEngineRef.current=false;setSurgeBusy(false);applyTrackMix();}
+  };
+  const restoreHistory=async(direction:'undo'|'redo')=>{
+    if(autoTake.current||recordPreparing.current||loopsRef.current.some(l=>l.isRecording())||voicePending.current.size||nativeStarting.current||deckPlayPreparing.current||switchingEngineRef.current)throw Error('Finish the pending recording or voice change before '+direction+'.');
+    const step=history.current.peek(direction,captureProject());if(!step)return;
+    historySuppressed.current=true;
+    try{
+      const p=step.project;
+      if(step.mixerOnly){
+        const sameTimeline=timelineRef.current===(p.mixerTimeline??null);saveAutoDocument(p.mixerTimeline??null,p.tracks);
+        masterRef.current={...p.master};setMasterOutput(p.master.level);setMasterMuted(p.master.muted);
+        if(!sameTimeline)restartAutoPlayback(nativePlaying.current.size?(nativeSessionOrigin.current??nativeFrame()??null):null);
+        autoUndo.current=null;saveDiagnosticMixer(p.tracks,p.master);applyTrackMix();
+      }else{
+        if(nativePlaying.current.size||loopsRef.current.some(l=>l.isRunning()))throw Error('Stop playback to '+direction+' this musical edit.');
+        await installProject(p,true);
+      }
+      history.current.commit(direction);
+    }finally{historySuppressed.current=false;}
+  };
+  const projectAction=async(op:string)=>{
+    if(!isTauri()||projectBusyRef.current)return;projectBusyRef.current=true;setTrackError(null);
+    try{
+      if(op==='undo'||op==='redo'){await restoreHistory(op);return;}
+      if(op==='save'||op==='saveAs'){await saveProject(op==='saveAs');return;}
+      if(op!=='new'&&op!=='open')return;if(autoTake.current?.touched)throw Error('Finish automation recording before opening or creating a project.');
+      if(nativePlaying.current.size||nativeStarting.current||recordPreparing.current||loopsRef.current.some(l=>l.isRunning()||l.isRecording()))throw Error('Stop playback before opening or creating a project.');
+      // Choose/validate first, so cancellation and bad files leave the deck unchanged.
+      const selected=op==='open'?await invoke<{name:string;document:unknown}|null>('project_choose_open'):null;
+      if(op==='open'&&!selected)return;
+      const next=selected?validateProject(selected.document):newProject(isLeftHandNotesRef.current);
+      if(projectBaseRef.current===null||coreFingerprint(captureProject(false))!==projectBaseRef.current){const choice=await invoke<string>('project_confirm_unsaved');if(choice==='cancel')return;if(choice==='save'){if(!await saveProject(false))return;}else if(choice!=='discard')return;}
+      await installProject(next);if(selected)await invoke('project_accept_open');else await invoke('project_new');markProject(selected?.name??null,next);history.current.reset();
+    }catch(e){setTrackError('Project: '+String(e));}finally{projectBusyRef.current=false;}
+  };
+  projectActionRef.current=op=>{void projectAction(op)};
+  useEffect(()=>{if(!isTauri())return;let alive=true;const p=listen<string>('pulse-project-command',e=>{if(alive)projectActionRef.current(e.payload)});return()=>{alive=false;void p.then(off=>off())}},[]);
+  useEffect(()=>{if(!isReady||!isTauri()||projectResumed.current)return;projectResumed.current=true;void invoke<{name:string;document:unknown}|null>('project_resume').then(r=>{if(!r?.document)return;const p=validateProject(r.document);markProject(r.name,p);}).catch(e=>setTrackError('Project resume: '+String(e)));},[isReady]);
+  useEffect(()=>{if(!isTauri()||!isReady)return;saveSessionControls({tempo:{mode:tempoMode,bpm:clampManualBpm(currentBPM||manualBpmRef.current||120)},keyMode,scaleMode,leftNotes:isLeftHandNotes});},[isReady,tempoMode,currentBPM,keyMode,scaleMode,isLeftHandNotes]);
+  const shiftVoice=(delta:number)=>{
+    if(switchingEngineRef.current||!voicesRef.current.length)return;
+    if(audioLayerMode==='dexed'){if(nativePlaying.current.size||loopsRef.current.some(l=>l.isRunning()||l.isRecording())){setTrackError('Stop playback before changing the Dexed voice.');return;}if(!surgeError){const idx=surgeRef.current?.shift(delta)??0;setSurgePreset(idx);updateToneSettings(s=>({...s,dexedPreset:idx}));restoreTone('dexed',idx);setTrackError(current=>current==='Stop playback before changing the Dexed voice.'?null:current);}return;}
+    if(audioLayerMode==='surge'&&!canUseSurge)return;
+    if(canUseSurge){if(!surgeError){const layer=surgeRef.current;if(layer&&isTauri()){const count=layer.names().length;const target=((voicePending.current.get(activeTrackRef.current)?.index??layer.index())+delta+count)%count;if(nativePlaying.current.has(activeTrackRef.current)&&layer.supportsLiveVoice()){void queueLiveVoice(activeTrackRef.current,target);return;}if(nativePlaying.current.size){setTrackError('Stop playback before changing this voice.');return;}if(layer.index()>=5||target>=5){void selectAudioEngine('surge',target);return;}}const idx=surgeRef.current?.shift(delta)??0;setSurgePreset(idx);updateToneSettings(s=>({...s,surgePreset:idx}));restoreTone('surge',idx);}return;}
+    if(canUseExternalMidi){void shiftProgram(delta);return;}
+    shiftInternalPreset(delta);
+  };
+
   const handleToggleView = useCallback(() => {
+    toneOpenRef.current=false;setToneOpen(false);
     if (isTracking) {
       void stopTracking();
     }
@@ -1315,40 +2147,41 @@ function App() {
     uiStore.toggleView();
   }, [isTracking, isSimulating, uiStore, stopSimulation]);
 
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key.toLowerCase() !== "d" || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement) return;
+      event.preventDefault();
+      handleToggleView();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleToggleView]);
+
   if (uiStore.activeView === "performance") {
-    return (
-      <PerformanceView
-        videoRef={videoRef}
-        canvasRef={canvasRef}
-        isReady={isReady}
-        isTracking={isTracking}
-        isSmartAudioActive={isSmartAudioActive}
-        selectedCamelotKey={selectedCamelotKey}
-        selectedScaleName={selectedScaleName}
-        keyMode={keyMode}
-        scaleMode={scaleMode}
-        currentBPM={currentBPM}
-        beatPhase={beatPhase}
-        predictedKey={predictedKey}
-        currentNoteName={currentNoteName}
-        performanceVariant={performanceVariant}
-        onStartTracking={() => {
-          setIsSimulating(false);
-          void startTracking();
-        }}
-        onStopTracking={() => {
-          void stopTracking();
-        }}
-        onToggleSmartAudio={() => {
-          void toggleSmartAudio();
-        }}
-        onTogglePerformanceVariant={() => {
-          setPerformanceVariant((prev) => (prev === "v3" ? "v2" : "v3"));
-        }}
-        onToggleView={handleToggleView}
-      />
-    );
+    const scope=contextHarmony(harmony,activeTrack),soundingHarmony=harmonyForSound(activeTrack);
+    // Solo is monitoring (routing), never a harmony edit target. Include
+    // unselected solo lanes only in the visualization, not scope.targets.
+    const soloIds=deck.flatMap((d,id)=>d.solo&&!d.muted?[id]:[]);
+    const contourIds=harmony.scope==='group'?[...new Set([...scope.targets,...soloIds])]:soloIds.length?soloIds:null;
+    return <PerformanceA2 projectName={isTauri()?(projectName??'Untitled'):undefined} projectDirty={projectDirty} videoRef={videoRef} canvasRef={canvasRef} isReady={isReady} isTracking={isTracking} cameraStartup={cameraStartup}
+      isSmartAudioActive={isSmartAudioActive} frame={frameSize} gesture={gestureState} leftNotes={isLeftHandNotes}
+      currentNoteName={currentNoteName} currentFilter={currentFilter} playMode={playMode} camelot={scope.reference.camelot}
+      scaleName={scope.reference.scale} playHarmony={soundingHarmony} harmonyScope={harmony.scope} harmonyKeyApply={harmony.keyApply} onHarmonyKeyApply={v=>commitHarmony(setHarmonyKeyApply(harmonyRef.current,v))} harmonyTargets={scope.targets} harmonyMixedKey={scope.mixedKey} harmonyMixedScale={scope.mixedScale} harmonyOverrides={scope.overridden} harmonyGroup={harmony.group} harmonyContours={contourIds?.map(id=>({id,...harmonyForSound(id)}))} harmonySoloIds={soloIds} onHarmonyScope={v=>{commitHarmony(setHarmonyScope(harmonyRef.current,v,activeTrackRef.current));if(v==='group'&&isTauri())openMixer();}} onHarmonyFollow={()=>commitHarmony(followGlobal(harmonyRef.current,activeTrackRef.current))} keyMode={keyMode} scaleMode={scaleMode} heardNotes={detectedNotes}
+      bpm={currentBPM || 120} tempoMode={tempoMode} beatPhase={beatPhase}
+      hasPhase={isSmartAudioActive && _isBPMTracking && tempoMode === "auto" && bpmConfidence >= DEFAULT_BPM_LOCK_POLICY.minConfidenceToUpdate}
+      pendingVoice={voicePending.current.get(activeTrack)} presetNames={canUseSurge?surgeNames:internalPresetNames} presetIndex={canUseSurge?surgePreset:internalPresetIndex} externalMidi={Boolean(canUseExternalMidi)} engine={audioLayerMode} engineBusy={surgeBusy} engineError={surgeError} onSelectEngine={mode=>{void selectAudioEngine(mode);}} adsr={adsrDebug} arp={arpGrooveDebug} arpSettings={arpSettings} effectiveArpRate={effectiveArpRate} onArpSettings={changeArpSettings}
+      masterOutput={masterOutput} masterMuted={masterMuted} onReadStereoMeter={()=>nativeMeter.current?.master??null} onMasterOutput={level => updateMasterOutput(level, masterMuted)} onMasterMute={() => updateMasterOutput(masterOutput, !masterMuted)}
+      onStart={() => {stereoBusRef.current?.resume();setIsSimulating(false); void startTracking();}} onStop={() => {void stopTracking();}}
+      onSmartAudio={() => {void toggleSmartAudio();}} onSwap={() => changeHands(!isLeftHandNotes)} onFrameSize={setFrameSize}
+      octave={toneSettings.octave} onOctave={changeOctave} noteRange={toneSettings.range} onNoteRange={changeRange} toneOpen={toneOpen} onToneOpen={editTone} onTonePreview={previewTone} toneValues={liveTone}
+      toneMapping={toneSettings.mapping[toneEngine]} onToneParameter={(k,v)=>editToneParameter(toneEngine,canUseSurge?surgePreset:internalPresetIndex,k,v)} onToneMapping={(axis,v)=>editMapping(toneEngine,axis,v)}
+      onSelectKey={setManualKey} onSelectScale={setManualScale} onKeyMode={mode => {const before=historyBefore();keyModeRef.current=mode;setKeyMode(mode);historyAfter(before,'Key mode');}}
+      onScaleMode={mode => {const before=historyBefore();scaleModeRef.current=mode;setScaleMode(mode);historyAfter(before,'Scale mode');}} onManualBpm={setManualTempo} onAutoTempo={setAutoTempo}
+      countIn={countIn} countInBeat={countInBeat} onToggleCountIn={toggleCountIn} liveTakeover={liveTrack===activeTrack} loop={loopState} onLoopLength={v=>{if(loopRef.current?.isRecording())return;const length=clampLength(v);changeTrackData(activeTrackRef.current,{length});loopRef.current?.setLength(length);if(!saveDeck(deckRef.current))setTrackError('Unable to save sequence length');}} onLoopRecord={()=>{void startDeckRecord();}} onLoopPlay={()=>{void startDeckPlay();}} onLoopStop={stopDeck}
+      tracks={deck.map((d,i)=>({id:i,engine:d.engine,level:d.level,muted:d.muted,solo:d.solo,loop:loopSnapshots[i],note:trackNotes[i],octave:d.tone.octave,range:d.tone.range}))} activeTrack={activeTrack} onTrackSelect={i=>{void selectTrack(i);}} onTrackMix={changeTrackMix} trackError={trackError} onOpenMixer={isTauri()?openMixer:undefined} onOpenVoice={isTauri()?openVoice:undefined} mixerHover={mixerHover}
+      onShiftPreset={shiftVoice} onAdvanced={handleToggleView} />;
   }
+
 
   return (
     <DevPanelView
@@ -1390,8 +2223,8 @@ function App() {
       autoPresetEnabled={autoPresetEnabled}
       autoSynthEnabled={autoSynthEnabled}
       autoInternalPresetEnabled={autoInternalPresetEnabled}
-      internalPresetNames={internalPresetNames}
-      internalPresetIndex={internalPresetIndex}
+      internalPresetNames={canUseSurge?surgeNames:internalPresetNames}
+      internalPresetIndex={canUseSurge?surgePreset:internalPresetIndex}
       simX={simX}
       simY={simY}
       simPinch={simPinch}
@@ -1416,7 +2249,7 @@ function App() {
       onToggleSmartAudio={() => {
         void toggleSmartAudio();
       }}
-      onSetIsLeftHandNotes={setIsLeftHandNotes}
+      onSetIsLeftHandNotes={changeHands}
       onSetKeyMode={setKeyMode}
       onSetSelectedCamelotKey={setSelectedCamelotKey}
       onSetScaleMode={setScaleMode}
@@ -1435,15 +2268,13 @@ function App() {
       onRebuildEngramNow={() => {
         void runEngramRebuild();
       }}
-      onShiftInternalPreset={shiftInternalPreset}
+      onShiftInternalPreset={shiftVoice}
       onSetAutoInternalPresetEnabled={setAutoInternalPresetEnabled}
-      onSetAudioLayerMode={setAudioLayerMode}
+      onSetAudioLayerMode={mode=>{void selectAudioEngine(mode);}}
       onSelectPrevVst={() => {
-        setAudioLayerMode("external");
         void selectPrevVst();
       }}
       onSelectNextVst={() => {
-        setAudioLayerMode("external");
         void selectNextVst();
       }}
       onSetAutoSynthEnabled={setAutoSynthEnabled}

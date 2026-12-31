@@ -1,187 +1,51 @@
-# 🎹 Pulse — Periodic Table of Music
+# PULSE
+### Perceptual Untethered Loop Synthesis Engine
+**See harmony. Shape sound.**
 
-<p align="center">
-  <img src="https://img.shields.io/badge/version-0.1.0-cyan?style=for-the-badge&logo=music" alt="Version">
-  <img src="https://img.shields.io/badge/platform-macOS-cyan?style=for-the-badge&logo=apple" alt="Platform">
-  <img src="https://img.shields.io/badge/framework-Tauri%20%2B%20React-blue?style=for-the-badge" alt="Framework">
-  <img src="https://img.shields.io/github/license/danilagoleen/pulse?style=for-the-badge" alt="License">
-</p>
+PULSE is a gesture-controlled musical instrument. Play, shape and record independent loops with your hands using a camera, then change their harmony without having to record them again. It is built for improvisation: the pattern is yours, and the music can keep moving.
 
-<p align="center">
-  <b>Музыкальная таблица Менделеева</b> — система управления звуком через жесты и AI-анализ.<br/>
-  <b>Periodic Table for Sound</b> — gesture-controlled music synthesis with AI analysis.
-</p>
+## Music you can see
 
----
+Harmony is part of the instrument, not an animation added afterwards. A circle of fifths with Camelot-compatible notation, an Itten-inspired colour mapping for the twelve pitch classes, and geometric contours of intervals and scales help you see relationships between notes. Relative patterns let you move the same gesture into another key or scale while keeping its rhythmic shape.
 
-## ✨ Уникальность / Uniqueness
+## Play
 
-**Pulse** — это симбиоз математики, цвета и музыки:
+- Use two hands for notes and effects; swap the hand roles to suit you.
+- Shape sound with synthesis controls, arpeggiation and gesture mappings.
+- Record independent loops on up to twelve tracks and mix their levels, pan, solo and mute.
+- Shift or unify the harmony of all tracks or a selected group. Use the mixer and automation to shape the performance.
+- Save and open projects, and undo or redo edits with the native menu.
 
-| Компонент | Описание |
-|-----------|----------|
-| 🎨 **Цвета Иттена** | 12 цветов спектра → 12 нот хроматической гаммы |
-| 🎡 **Колесо Камелота** | 24 позиции (12 мажор + 12 минор) для гармонического движения |
-| 📐 **Scale-геометрия** | 34+ масштаба от хроматики до пентатоники с вершинами и цветами |
-| 🤖 **AI-анализ** | Определение BPM, тональности, автоматический подбор шкалы |
-| 👋 **Hand Tracking** | MediaPipe — руками как на Theremin |
+## Get PULSE
 
-> *«Музыка — это математика, видимая ухом. Pulse делает её видимой глазам.»*
+This 0.15.6 source release is available now. The tested Apple silicon DMG is not attached to this release; the binary distribution review is separate. The built-in instrument and camera tracking do not require an external synthesizer.
 
----
+1. Download the DMG from the official GitHub Releases page and compare its SHA-256 checksum with the value published alongside it.
+2. Open the DMG and drag PULSE into Applications.
+3. **macOS security:** the current preview is ad-hoc signed, not signed with an Apple Developer ID and not notarized by Apple. macOS may warn or refuse to open it. See [Apple’s guidance on safely opening apps](https://support.apple.com/en-us/102445); do not disable Gatekeeper or ignore malware warnings. Alternatively, build from source below.
+4. Grant camera access if you want gesture control (and microphone access only if you use audio input). These are separate macOS privacy permissions.
 
-## ✅ Сделано / What's Done
+For more sounds, install optional Audio Unit instruments separately:
+- [Surge XT](https://surge-synthesizer.github.io/downloads/)
+- [Dexed](https://github.com/asb2m10/dexed/releases)
 
-### Core Features
-- [x] **Tauri + React + TypeScript** — нативное macOS приложение
-- [x] **MediaPipe Hand Tracking** — отслеживание рук в реальном времени
-- [x] **WebAudio Synth Engine** — осцилляторы, ADSR, фильтры
-- [x] **Smart Audio Analysis** — определение нот из микрофона
-- [x] **BPM Detection** — анализ темпа в реальном времени
-- [x] **Key Detection** — определение тональности (Krumhansl algorithm)
-- [x] **Scale Refinement** — минимальная шкала (пентатоника > мажор > хроматика)
-- [x] **34 Musical Scales** — база данных с интервалами, вершинами, цветами, жанрами
-- [x] **Unified Wheel UI** — колесо Камелота + Itten colors + геометрия масштабов
-- [x] **Left/Right Hand Mapping** — левая рука = ноты, правая = фильтр
-- [x] **Real-time Scale Display** — показывает выбранную шкалу и ноты
+PULSE does not distribute those plug-ins. They remain separate projects with their own licences and installers.
 
-### Technical
-- [x] Ring buffer для аудио
-- [x] Chromagram analysis
-- [x] Harmonic detection
-- [x] Smoothing filters для жестов
+## Build from source
 
----
+For the macOS native build, install the Rust toolchain and Xcode Command Line Tools, plus a compatible Node.js/npm version. In the source checkout:
 
-## 🚀 В планах / Roadmap
-
-### Phase 1: ARP & Synthesis
-- [ ] **Мягкий переход в ARP** — как в Kaos (плавное arpeggiate по двум нотам)
-- [ ] **Матрица Scale → Genre → VST** — автовыбор синтезатора по жанру
-- [ ] **BPM Impulse Light** — импульс света в центре Камелота
-
-### Phase 2: Visualization
-- [ ] **Piano Roll** — визуализация нот пользователя (легато/арп маркеры)
-- [ ] **Color Key Filter** — цветовая клавиша как фильтр для видео с камеры
-- [ ] **Sound Wave Visualizer** — живая звуковая волна
-
-### Phase 3: Recording & Performance
-- [ ] **MIDI Recording** — запись MIDI-дорожек
-- [ ] **Loop Engine** — лупер с наложением
-- [ ] **Multitrack** — несколько дорожек
-
-### Phase 4: Expansion
-- [ ] ** расширение базы FX** — эффекты: reverb, delay, chorus, phaser
-- [ ] **MIDI Controllers** — поддержка внешних контроллеров
-- [ ] **Mac Touchpad** — управление с тачпада как альтернатива камере
-- [ ] **Audio Input** — импорт не только микрофона, но и MIDI/Line вход
-
-### Phase 5: Advanced AI
-- [ ] **VETKA Nodal Modulations** — модуляции по двум квадратам
-- [ ] **AI DJ Mode** — автоматический подбор следующей тональности по Камелот-матрице
-
----
-
-## 📁 Структура проекта / Project Structure
-
-```
-pulse/
-├── src/
-│   ├── audio/               # Audio engine
-│   │   ├── SmartAudioEngine.ts   # BPM + Key detection
-│   │   ├── SynthEngine.ts        # WebAudio synth
-│   │   ├── Arpeggiator.ts         # ARP patterns
-│   │   ├── KeyDetector.ts         # Key detection
-│   │   ├── BPMDetector.ts         # Tempo analysis
-│   │   └── CircularAudioBuffer.ts
-│   ├── music/
-│   │   ├── theory.ts         # Music theory utils
-│   │   └── scales_db.ts     # 34 scales database
-│   ├── vision/
-│   │   └── HandTracker.ts    # MediaPipe integration
-│   ├── components/
-│   │   ├── UnifiedWheel.tsx    # Camelot + Itten + Geometry
-│   │   ├── CamelotModeWheel.tsx
-│   │   └── Header.tsx
-│   └── App.tsx              # Main UI
-├── docs/                   # Research & documentation
-├── src-tauri/              # Rust backend
-└── README.md
-```
-
----
-
-## 🧪 Технологии / Tech Stack
-
-| Категория | Технология |
-|-----------|------------|
-| **Framework** | Tauri v2 (Rust) |
-| **Frontend** | React 18 + TypeScript + Vite |
-| **Hand Tracking** | MediaPipe Hands |
-| **Audio** | WebAudio API |
-| **Music Theory** | Custom algorithms + Chromagram |
-| **Styling** | TailwindCSS |
-
----
-
-## 👥 Команда / Contributors
-
-- **BigPicle** — Architect, AI Integration, Development
-- **Grok** — Research, Music Theory Analysis
-- **Minimax 2.5** — AI Assistance
-- **Kimi K2.5** — Research, Architecture Planning
-
----
-
-## 📄 License
-
-MIT License — подробности в файле [LICENSE](LICENSE)
-
----
-
-## 🏃‍♂️ Запуск / Run
-
-```bash
-# Install dependencies
-npm install
-
-# Development
-npm run tauri dev
-
-# Build
+```sh
+npm ci
+npm test
+npm run build
 npm run tauri build
 ```
 
----
+The macOS sidecar is built from the project Swift/C sources; the pinned MediaPipe Hands resources are copied from the installed npm package during the build.
 
-## External Dependencies
+## Licence
 
-### Required
-- **Node.js 18+** — runtime
-- **npm** — package manager
-- **Rust** — for Tauri backend
+This release uses Mozilla Public License 2.0 for the rights-controlled PULSE code; see [LICENSE](LICENSE). Earlier MIT-licensed releases retain the rights granted by their original [MIT licence](LICENSE-MIT). Third-party components, symbols and assets retain their own licences and copyright notices; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-### npm Packages
-```bash
-npm install
-```
-
-### Optional
-- **MediaPipe** — for hand tracking (`@mediapipe/hands`, `@mediapipe/camera_utils`)
-- **Tauri CLI** — for building (`npm install -D @tauri-apps/cli`)
-
-### System Requirements
-- macOS 11+ (tested on Intel and Apple Silicon)
-- Webcam for hand tracking
-
-### Quick Start
-```bash
-npm install
-npm run tauri dev
-```
-
----
-
-<p align="center">
-  <sub>Built with ❤️ by VETKA + BigPicle + Grok + Kimi + Minimax</sub>
-</p>
+PULSE is an independent project. Camelot notation is a compatibility reference to the harmonic mixing system associated with Mixed In Key and Mark Davis, not a claim of affiliation or ownership.

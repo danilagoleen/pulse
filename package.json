@@ -1,7 +1,7 @@
 {
   "name": "tauri-app",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.15.6",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -27,14 +27,13 @@
     "spectral:ingest": "python3 scripts/ingest_spectral_telemetry.py",
     "test:personalization": "vitest run src/__tests__/personalization_feedback.test.ts --reporter=verbose",
     "bundle:hands": "node scripts/bundle_mediapipe_hands.mjs",
-    "predev": "npm run bundle:hands",
-    "prebuild": "npm run bundle:hands"
+    "predev": "npm run bundle:hands && node scripts/build_surge_host.mjs",
+    "prebuild": "npm run bundle:hands && node scripts/build_surge_host.mjs"
   },
   "dependencies": {
     "@mediapipe/camera_utils": "^0.3.1675466862",
     "@mediapipe/drawing_utils": "^0.3.1675466124",
     "@mediapipe/hands": "0.4.1675469240",
-    "@mediapipe/tasks-vision": "^0.10.32",
     "@tailwindcss/vite": "^4.2.0",
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-opener": "^2",

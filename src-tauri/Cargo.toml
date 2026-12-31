@@ -1,6 +1,6 @@
 [package]
 name = "tauri-app"
-version = "0.1.1"
+version = "0.15.6"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -18,8 +18,14 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+base64 = "0.22"
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 midir = "0.10"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "=0.6.3"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSOpenPanel", "NSSavePanel", "NSAlert", "NSApplication", "NSPanel", "NSWindow", "NSButton"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSArray", "NSString", "NSURL"] }

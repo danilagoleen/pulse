@@ -1,3 +1,5 @@
+mod surge_host;
+mod project_file;
 use midir::{MidiOutput, MidiOutputConnection, MidiOutputPort};
 #[cfg(target_os = "macos")]
 use midir::os::unix::VirtualOutput;
@@ -12,7 +14,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::Manager;
+use tauri::{Manager, Emitter};
 
 #[derive(Serialize)]
 struct SynthPluginStatus {
@@ -885,6 +887,20 @@ fn open_plugin_folder() -> Result<String, String> {
     Ok(plugin_dir.display().to_string())
 }
 
+// Startup diagnostics are local, numeric and limited to declared stages. No camera/audio data.
+#[tauri::command]
+fn append_startup_timing(app: tauri::AppHandle, kind: String, run: u64, stage: String, elapsed_ms: f64, ok: bool) -> Result<(), String> {
+    let valid = match kind.as_str() {
+        "camera" => ["permission", "get_user_media", "video_play", "model_init", "first_frame", "total"].contains(&stage.as_str()),
+        "surge" => ["engine_switch", "host_ready", "total"].contains(&stage.as_str()),
+        "warmup" => ["model_init", "first_frame", "total"].contains(&stage.as_str()),
+        _ => false,
+    };
+    if !valid || !elapsed_ms.is_finite() || elapsed_ms < 0.0 || elapsed_ms > 3600000.0 { return Err("Invalid startup timing".into()); }
+    let path=app.path().app_data_dir().map_err(|e|e.to_string())?.join("startup_timings.jsonl");
+    append_jsonl_line(&path, &serde_json::json!({"kind":kind,"run":run,"stage":stage,"elapsed_ms":elapsed_ms,"ok":ok}).to_string())
+}
+
 #[tauri::command]
 fn append_feedback_event(app: tauri::AppHandle, event_json: String) -> Result<String, String> {
     let events_path = resolve_feedback_events_path(&app)?;
@@ -1091,13 +1107,67 @@ fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
 }
 
+// Fit the complete performance instrument to the monitor's usable area, not its raw Retina pixels.
+fn initial_content_size(work: (u32,u32), scale: f64, decoration: (u32,u32)) -> (u32,u32) {
+    let margin = (12.0 * scale).round() as u32;
+    let available = (work.0.saturating_sub(decoration.0 + 2*margin), work.1.saturating_sub(decoration.1 + 2*margin));
+    (available.0.min((1600.0*scale).round() as u32).max(1), available.1.min((1000.0*scale).round() as u32).max(1))
+}
+
+#[tauri::command]
+async fn open_mixer(app:tauri::AppHandle)->Result<(),String>{
+    if let Some(w)=app.get_webview_window("mixer"){
+        w.show().map_err(|e|e.to_string())?;w.set_focus().map_err(|e|e.to_string())?;return Ok(())
+    }
+    tauri::WebviewWindowBuilder::new(&app,"mixer",tauri::WebviewUrl::App("index.html".into()))
+        .title("Pulse — Mixer").inner_size(1400.0,660.0).min_inner_size(780.0,510.0).resizable(true).build().map_err(|e|e.to_string())?;
+    Ok(())
+}
+#[tauri::command]
+async fn open_voice(app:tauri::AppHandle)->Result<(),String>{
+    if let Some(w)=app.get_webview_window("voice"){w.show().map_err(|e|e.to_string())?;w.set_focus().map_err(|e|e.to_string())?;return Ok(())}
+    tauri::WebviewWindowBuilder::new(&app,"voice",tauri::WebviewUrl::App("index.html".into()))
+        .title("Pulse — Voice").inner_size(760.0,680.0).min_inner_size(480.0,420.0).resizable(true).build().map_err(|e|e.to_string())?;
+    Ok(())
+}
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            project_file::install_menu(app.handle())?;
+            if let Some(window) = app.get_webview_window("main") {
+                if let Some(monitor) = window.current_monitor().ok().flatten().or_else(|| window.primary_monitor().ok().flatten()) {
+                    let area = monitor.work_area();
+                    let outer = window.outer_size().ok();
+                    let inner = window.inner_size().ok();
+                    let frame = match (outer,inner) { (Some(o),Some(i)) => (o.width.saturating_sub(i.width),o.height.saturating_sub(i.height)), _ => (0,(32.0*monitor.scale_factor()) as u32) };
+                    let (w,h) = initial_content_size((area.size.width,area.size.height),monitor.scale_factor(),frame);
+                    let _ = window.set_size(tauri::PhysicalSize::new(w,h));
+                    let x = area.position.x + area.size.width.saturating_sub(w+frame.0) as i32/2;
+                    let y = area.position.y + area.size.height.saturating_sub(h+frame.1) as i32/2;
+                    let _ = window.set_position(tauri::PhysicalPosition::new(x,y));
+                }
+                let _ = window.show();
+            }
+            Ok(())
+        })
+        .on_menu_event(project_file::menu_event)
+        .on_window_event(|window,event|{
+            if let tauri::WindowEvent::Destroyed=event{
+                if window.label()=="mixer"{let _=window.app_handle().emit_to("main","pulse-mixer-closed",());}
+                else if window.label()=="voice"{let _=window.app_handle().emit_to("main","pulse-voice-closed",());}
+                else if window.label()=="main"{for label in ["mixer","voice"]{if let Some(w)=window.app_handle().get_webview_window(label){let _=w.destroy();}}}
+            }
+        })
+        .manage(project_file::ProjectFiles::default())
         .manage(MidiState::new())
         .manage(VstRackState::new())
+        .manage(surge_host::SurgeHostState::default())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
+            project_file::project_save,project_file::project_choose_open,project_file::project_accept_open,project_file::project_new,project_file::project_resume,project_file::project_confirm_unsaved,
+            open_mixer,
+            open_voice,
             greet,
             get_synth_status,
             scan_vst_rack,
@@ -1113,8 +1183,16 @@ pub fn run() {
             send_midi_program_change,
             send_midi_all_notes_off,
             launch_surge_xt,
+            surge_host::surge_start,
+            surge_host::surge_action,
+            surge_host::pulse_native_meters,
+            surge_host::pulse_transport_action,
+            surge_host::pulse_internal_action,
+            surge_host::surge_render_pcm,
+            surge_host::surge_stop,
             open_plugin_folder,
             append_feedback_event,
+            append_startup_timing,
             append_spectral_telemetry,
             runtime_path_diagnostics,
             run_pipeline_step,
@@ -1127,6 +1205,13 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn initial_window_fits_small_retina_and_large_displays() {
+        assert_eq!(super::initial_content_size((2880,1740),2.0,(0,56)),(2832,1636));
+        assert_eq!(super::initial_content_size((3840,2160),1.0,(0,30)),(1600,1000));
+        assert_eq!(super::initial_content_size((1280,720),1.0,(0,30)),(1256,666));
+    }
+
     use super::{
         append_jsonl_line, rebuild_engram_profile_native, resolve_feedback_events_path_with_context,
         resolve_spectral_telemetry_path_with_context, FeedbackPathSource, SpectralPathSource,

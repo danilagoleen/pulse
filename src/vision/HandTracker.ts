@@ -1,5 +1,6 @@
 import { Hands, Results, HAND_CONNECTIONS } from "@mediapipe/hands";
 import assets from "./mediapipeHandsAssets.json";
+import {StartupTiming} from "./StartupTiming";
 
 function locateHandsAsset(file: string): string {
   if (!assets.files.includes(file)) {
@@ -12,11 +13,14 @@ function trackingError(stage: string, cause: unknown): Error {
   return new Error(`Hand tracking ${stage}: ${cause instanceof Error ? cause.message : String(cause)}`);
 }
 
+export interface HandLandmark { x: number; y: number; z: number; }
+
 export interface HandData {
   x: number;
   y: number;
   z: number;
   isPinching: boolean;
+  landmarks?: readonly HandLandmark[];
 }
 
 export interface GestureState {
@@ -34,6 +38,10 @@ export class HandTracker {
   private isRunning: boolean = false;
   private animationFrameId: number | null = null;
   private isLeftHandNotes: boolean = true;
+  private renderCameraImage = true;
+  private warming:Promise<boolean>|null=null;
+  private warmed=false;
+  private disposed=false;
 
   private smoothingFactor = 0.3;
   private prevLeft: HandData | null = null;
@@ -50,22 +58,52 @@ export class HandTracker {
     videoEl: HTMLVideoElement,
     canvasEl: HTMLCanvasElement,
     onGesture: (state: GestureState) => void,
-    onError?: (error: Error) => void
+    onError?: (error: Error) => void,
+    renderCameraImage = true
   ): Promise<void> {
     console.log("[HandTracker] Initializing...");
     
     await this.stop();
-    await this.closeHands();
+    if(this.warming)await this.warming;
+    if(this.disposed)throw new Error("Hand tracker disposed");
+    const reuse=this.warmed&&this.hands!==null;
+    this.warmed=false;
+    if(!reuse)await this.closeHands();
     this.videoElement = videoEl;
     this.canvasElement = canvasEl;
     this.canvasCtx = canvasEl.getContext("2d");
     this.onGesture = onGesture;
     this.onError = onError ?? null;
+    this.renderCameraImage = renderCameraImage;
 
     if (!this.canvasCtx) throw new Error("Hand tracking requires a 2D canvas context");
+    if(!reuse)await this.createHands();
+    console.log("[HandTracker] MediaPipe Hands initialized");
+  }
+
+  /** Warm up only a synthetic blank frame, never a camera or microphone. */
+  public prewarm():Promise<boolean> {
+    if(this.disposed||this.videoElement||this.isRunning)return Promise.resolve(false);
+    if(this.warming)return this.warming;
+    if(this.warmed)return Promise.resolve(true);
+    const trace=new StartupTiming('warmup');
+    this.warming=(async()=>{
+      try{
+        trace.begin('model_init'); await this.createHands();
+        trace.begin('first_frame');const blank=document.createElement('canvas');blank.width=640;blank.height=480;
+        const ctx=blank.getContext('2d');if(!ctx)throw Error('No synthetic canvas');ctx.fillStyle='#000';ctx.fillRect(0,0,640,480);
+        if(this.disposed)throw Error('Hand tracker disposed');
+        await this.hands!.send({image:blank});
+        this.warmed=!this.disposed;trace.finish(this.warmed);if(this.disposed)await this.closeHands();return this.warmed;
+      }catch(e){trace.finish(false);await this.closeHands();console.warn('[HandTracker] Warmup failed; normal camera start remains available',e);return false;}
+    })().finally(()=>{this.warming=null;});return this.warming;
+  }
+
+  private async createHands():Promise<void> {
     this.hands = new Hands({ locateFile: locateHandsAsset });
 
     this.hands.setOptions({
+      selfieMode: false, // Raw camera input is unmirrored; only display coordinates are mirrored.
       maxNumHands: 2,
       modelComplexity: 1,
       minDetectionConfidence: 0.5,
@@ -79,8 +117,6 @@ export class HandTracker {
       await this.closeHands();
       throw trackingError("initialization failed", cause);
     }
-    
-    console.log("[HandTracker] MediaPipe Hands initialized");
   }
 
   private smoothValue(current: number, previous: number | undefined): number {
@@ -108,13 +144,15 @@ export class HandTracker {
   private onResults(results: Results) {
     if (!this.canvasElement || !this.canvasCtx) return;
 
+    if (this.renderCameraImage) {
     this.canvasCtx.save();
     this.canvasCtx.clearRect(0, 0, this.canvasElement.width, this.canvasElement.height);
     
     // Flip horizontally to match mirrored video
     this.canvasCtx.translate(this.canvasElement.width, 0);
     this.canvasCtx.scale(-1, 1);
-    this.canvasCtx.drawImage(results.image, 0, 0, this.canvasElement.width, this.canvasElement.height);
+      this.canvasCtx.drawImage(results.image, 0, 0, this.canvasElement.width, this.canvasElement.height);
+    }
 
     let leftHand: HandData | null = null;
     let rightHand: HandData | null = null;
@@ -123,7 +161,9 @@ export class HandTracker {
       for (let i = 0; i < results.multiHandLandmarks.length; i++) {
         const landmarks = results.multiHandLandmarks[i];
         const handedness = results.multiHandedness[i];
-        const isLeft = handedness.label === "Left";
+        // MediaPipe handedness assumes mirrored selfie input. Raw getUserMedia pixels are not mirrored.
+        // See https://chuoling.github.io/mediapipe/solutions/hands.html#multi_handedness
+        const isLeft = handedness.label === "Right";
 
         const indexTip = landmarks[8];
         const thumbTip = landmarks[4];
@@ -141,6 +181,7 @@ export class HandTracker {
           y: indexTip.y,
           z: indexTip.z,
           isPinching,
+          landmarks: landmarks.map(point => ({ x: 1 - point.x, y: point.y, z: point.z })),
         };
 
         if (isLeft) {
@@ -149,6 +190,7 @@ export class HandTracker {
             y: this.smoothValue(rawData.y, this.prevLeft?.y),
             z: this.smoothValue(rawData.z, this.prevLeft?.z),
             isPinching: rawData.isPinching,
+            landmarks: rawData.landmarks,
           };
           leftHand = this.prevLeft;
         } else {
@@ -157,6 +199,7 @@ export class HandTracker {
             y: this.smoothValue(rawData.y, this.prevRight?.y),
             z: this.smoothValue(rawData.z, this.prevRight?.z),
             isPinching: rawData.isPinching,
+            landmarks: rawData.landmarks,
           };
           rightHand = this.prevRight;
         }
@@ -167,6 +210,7 @@ export class HandTracker {
           ? (this.isLeftHandNotes ? notesColor : filterColor)
           : (this.isLeftHandNotes ? filterColor : notesColor);
 
+        if(this.renderCameraImage){
         this.drawConnectors(this.canvasCtx, landmarks, HAND_CONNECTIONS, {
           color: color,
           lineWidth: 2,
@@ -176,10 +220,11 @@ export class HandTracker {
           lineWidth: 1,
           radius: 3,
         });
+        }
       }
     }
 
-    this.canvasCtx.restore();
+    if(this.renderCameraImage)this.canvasCtx.restore();
 
     if (this.onGesture) {
       this.onGesture({ leftHand, rightHand });
@@ -269,7 +314,8 @@ export class HandTracker {
   }
 
   public dispose() {
+    this.disposed=true;this.warmed=false;
     void this.stop();
-    void this.closeHands();
+    if(this.warming)void this.warming.finally(()=>this.closeHands());else void this.closeHands();
   }
 }

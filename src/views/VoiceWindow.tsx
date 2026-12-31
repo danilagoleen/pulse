@@ -1,0 +1,30 @@
+import {useEffect,useMemo,useState} from 'react';
+import {emitTo,listen} from '@tauri-apps/api/event';
+import {CircleX} from 'lucide-react';
+import {filterVoices,voiceCategories,readRatings,writeRatings,toggleRating,requiresAudioInput,type VoiceSnapshot,type VoiceCommand} from '../music/VoiceCatalog';
+import {trackColor} from '../music/MixerModel';
+import type {TrackEngine} from '../music/TrackDeck';
+import './voice-window.css';
+export function VoicePanel({state,send}:{state:VoiceSnapshot;send:(c:VoiceCommand)=>void}){
+ const [search,setSearch]=useState(''),[category,setCategory]=useState(''),[ratingFilter,setRatingFilter]=useState<'all'|'negative'|'favorite'>('all'),[limit,setLimit]=useState(100);
+ const [ratings,setRatings]=useState(()=>readRatings(localStorage));
+ const categories=useMemo(()=>voiceCategories(state.entries),[state.entries]);
+ const matches=useMemo(()=>filterVoices(state.entries,search,category,ratings.favorites,ratingFilter==='favorite',ratings.negatives,ratingFilter==='negative'),[state.entries,search,category,ratings,ratingFilter]);
+ useEffect(()=>{setCategory('');setLimit(100)},[state.engine]);
+ useEffect(()=>{setLimit(100)},[search,category,ratingFilter]);
+ const toggle=(id:string,kind:'favorite'|'negative')=>setRatings(prev=>{const next=toggleRating(prev,id,kind);writeRatings(localStorage,next);return next});
+ const filter=(kind:'favorite'|'negative')=>setRatingFilter(v=>v===kind?'all':kind);
+ const engine=state.engine==='surge'?'Surge XT':state.engine==='dexed'?'Dexed AU':state.engine==='internal'?'Internal':'External MIDI';
+ return <main className="voice-shell">
+  <header className="voice-header"><div><b>PULSE</b><span> / VOICE</span></div><label style={{color:trackColor(state.track)}}>Track <select aria-label="Voice target track" value={state.track} disabled={state.busy} onChange={e=>send({op:'track',track:Number(e.target.value)})}>{Array.from({length:12},(_,i)=><option key={i} value={i}>Track {String(i+1).padStart(2,'0')}</option>)}</select></label><strong>{engine}</strong></header>
+  <div className="voice-tools"><input aria-label="Search voices" type="search" placeholder="Search by name…" value={search} onChange={e=>setSearch(e.target.value)}/><button aria-pressed={ratingFilter==='negative'} onClick={()=>filter('negative')}><CircleX size={15}/> Negative</button><button aria-pressed={ratingFilter==='favorite'} onClick={()=>filter('favorite')}>★ Favorites</button><button disabled={!state.playing} onClick={()=>send({op:'stop'})}>■ Stop</button></div>
+  <div className="voice-body"><aside aria-label="Voice categories"><div className="voice-library"><label>LIBRARY<select aria-label="Voice sound engine" value={state.engine} disabled={state.busy||state.playing} onChange={e=>send({op:'engine',track:state.track,engine:e.target.value as TrackEngine})}><option value="internal">Internal</option><option value="surge">Surge XT</option><option value="dexed">Dexed AU</option>{state.engine==='external'&&<option value="external" disabled>External MIDI</option>}</select></label></div><div className="voice-categories"><button aria-pressed={!category} onClick={()=>setCategory('')}>All <small>{state.entries.length}</small></button>{categories.map(c=><button key={c} aria-pressed={category===c} title={c} onClick={()=>setCategory(c)}>{c}</button>)}</div></aside><section className="voice-results" aria-label="Voice results"><div className="voice-list-head"><span>{matches.length.toLocaleString()} voices</span><span>{state.busy?'Loading…':state.pending!=null?'Next cycle: '+(state.entries.find(e=>e.index===state.pending)?.name??'voice'):state.playing?(state.liveSwitch?'Select for next cycle':'Stop playback to select'):'Select a voice'}</span>{state.pending!=null&&<button className="voice-cancel" disabled={state.busy} onClick={()=>send({op:'cancel',track:state.track})} aria-label="Cancel pending voice">×</button>}</div>
+  <div className="voice-overflow">{matches.slice(0,limit).map(e=><div className="voice-row" key={e.id} data-selected={e.index===state.current} data-pending={e.index===state.pending}><button className="voice-row-name" aria-label={'Select '+e.name} aria-pressed={e.index===state.current} disabled={state.busy||(state.playing&&!state.liveSwitch)||requiresAudioInput(e)} title={requiresAudioInput(e)?'Input effect requires an audio signal':e.name} onClick={()=>send({op:'choose',track:state.track,engine:state.engine,index:e.index,id:e.id})}><strong>{e.name}{e.index===state.pending&&<small className="voice-pending-label"> · NEXT</small>}</strong><span>{requiresAudioInput(e)?'Input FX · needs audio':e.category}</span></button><button className="voice-negative" aria-label={(ratings.negatives.has(e.id)?'Remove negative ':'Mark negative ')+e.name} aria-pressed={ratings.negatives.has(e.id)} onClick={()=>toggle(e.id,'negative')}><CircleX size={19}/></button><button className="voice-star" aria-label={(ratings.favorites.has(e.id)?'Remove favorite ':'Add favorite ')+e.name} aria-pressed={ratings.favorites.has(e.id)} onClick={()=>toggle(e.id,'favorite')}>{ratings.favorites.has(e.id)?'★':'☆'}</button></div>)}{matches.length>limit&&<button className="voice-more" onClick={()=>setLimit(n=>n+100)}>Show more ({matches.length-limit})</button>}{!matches.length&&<p className="voice-empty">{ratingFilter==='favorite'?'No matching favorites':ratingFilter==='negative'?'No matching negatives':'No matching voices'}</p>}</div></section></div>
+  <footer>{state.error||'Search & select · ratings are saved · your track arrangement stays intact'}</footer>
+ </main>;
+}
+export function VoiceWindow(){
+ const [state,setState]=useState<VoiceSnapshot|null>(null);
+ useEffect(()=>{let alive=true;const p=listen<VoiceSnapshot>('pulse-voice-state',e=>{if(alive)setState(e.payload)}).then(off=>{if(!alive){off();return ()=>{}};void emitTo('main','pulse-voice-command',{op:'ready'});return off});return()=>{alive=false;void p.then(off=>off())}},[]);
+ return state?<VoicePanel state={state} send={c=>{void emitTo('main','pulse-voice-command',c)}}/>:<div className="voice-wait">Connecting to PULSE…</div>
+}

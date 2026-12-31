@@ -39,6 +39,6 @@ export const telemetryJepa = (
 ): string =>
   formatTelemetryMessage("jepa", { action, reason, top1, top2 });
 
-export const telemetryAudioLayer = (mode: "internal" | "external"): string =>
+export const telemetryAudioLayer = (mode: "internal" | "external" | "surge" | "dexed"): string =>
   formatTelemetryMessage("audio_layer", { mode });
 
