@@ -16,9 +16,13 @@ Harmony is part of the instrument, not an animation added afterwards. A circle o
 - Shift or unify the harmony of all tracks or a selected group. Use the mixer and automation to shape the performance.
 - Save and open projects, and undo or redo edits with the native menu.
 
+## Optional local CHECK
+
+Harmony and tempo CHECK offer advisory candidates for live improvisation. CHECK requires a separately configured local analysis runtime; neither Python analysis dependencies nor model weights are included. Ordinary PULSE performance requires neither. See [local CHECK setup](scripts/check-local.md).
+
 ## Get PULSE
 
-PULSE 0.15.6 is available as source and as a [macOS Apple silicon DMG preview](https://github.com/danilagoleen/pulse/releases/tag/v0.15.6). Download the [DMG](https://github.com/danilagoleen/pulse/releases/download/v0.15.6/PULSE_0.15.6_aarch64_preview.dmg) and [SHA-256 checksum](https://github.com/danilagoleen/pulse/releases/download/v0.15.6/PULSE_0.15.6_aarch64_preview.sha256). The [binary notice verification](https://github.com/danilagoleen/pulse/releases/download/v0.15.6/BINARY_NOTICE_VERIFICATION.md) is included in the release. The built-in instrument and camera tracking do not require an external synthesizer.
+PULSE 0.16.0 is a source release candidate. The previous PULSE 0.15.6 is available as source and as a [macOS Apple silicon DMG preview](https://github.com/danilagoleen/pulse/releases/tag/v0.15.6). Download the [DMG](https://github.com/danilagoleen/pulse/releases/download/v0.15.6/PULSE_0.15.6_aarch64_preview.dmg) and [SHA-256 checksum](https://github.com/danilagoleen/pulse/releases/download/v0.15.6/PULSE_0.15.6_aarch64_preview.sha256). The [binary notice verification](https://github.com/danilagoleen/pulse/releases/download/v0.15.6/BINARY_NOTICE_VERIFICATION.md) is included in the release. The built-in instrument and camera tracking do not require an external synthesizer.
 
 1. Download the DMG from the official GitHub Releases page and compare its SHA-256 checksum with the value published alongside it.
 2. Open the DMG and drag PULSE into Applications.

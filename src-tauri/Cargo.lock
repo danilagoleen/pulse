@@ -3612,7 +3612,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-app"
-version = "0.15.6"
+version = "0.16.0"
 dependencies = [
  "base64 0.22.1",
  "midir",

@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>English</string>
 	<key>CFBundleDisplayName</key>
-	<string>Pulse Undo Test 0.15.6</string>
+	<string>PULSE</string>
 	<key>CFBundleExecutable</key>
 	<string>tauri-app</string>
 	<key>CFBundleIconFile</key>
@@ -15,13 +15,13 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Pulse Undo Test 0.15.6</string>
+	<string>PULSE</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.15.6</string>
+	<string>0.16.0</string>
 	<key>CFBundleVersion</key>
-	<string>0.15.6</string>
+	<string>0.16.0</string>
 	<key>CSResourcesFileMapped</key>
 	<true/>
 	<key>LSMinimumSystemVersion</key>
@@ -33,6 +33,6 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Pulse needs microphone access to analyze audio for BPM detection.</string>
+	<string>PULSE needs microphone access for optional harmony and tempo analysis.</string>
 </dict>
 </plist>

@@ -15,6 +15,7 @@ import {StartupTiming, type StartupStage} from "./vision/StartupTiming";
 import { Arpeggiator, type ArpRate } from "./audio/Arpeggiator";
 import {anchoredPool,resolveArpRate,type ArpSettings} from "./audio/ArpControls";
 import { ExternalMidiLayer, MidiOutputInfo } from "./audio/ExternalMidiLayer";
+import { AudioCheck, type CheckKind, type CheckStatus } from "./audio/AudioCheck";
 import { SmartAudioEngine } from "./audio/SmartAudioEngine";
 import { KeyDetector } from "./audio/KeyDetector";
 import { HandTracker, GestureState } from "./vision/HandTracker";
@@ -53,7 +54,7 @@ import { PerformanceA2 } from "./views/PerformanceA2";
 import {GestureLoop,type GestureSequence,SharedBeatTransport,clampLength,captureRoles,roleGesture,type LoopSnapshot} from "./music/GestureLoop";
 import {initialDeck,saveDeck,readProjectHarmony,readMixerTimeline,idleSnapshot,mixTracks,isAU,type TrackData,type TrackEngine} from "./music/TrackDeck";
 import {parseVoiceCommand,requiresAudioInput,type VoiceSnapshot,type VoiceCommand} from "./music/VoiceCatalog";
-import {type Harmony,type HarmonyState,trackHarmony,compactHarmonyState,contextHarmony,editHarmony,detectedHarmony,setHarmonyScope,toggleHarmonyGroup,followGlobal,setHarmonyKeyApply,harmonySignature,nextHarmonyBoundary} from './music/HarmonyScope';
+import {type Harmony,type HarmonyState,trackHarmony,compactHarmonyState,contextHarmony,editHarmony,applyCheckHarmony,detectedHarmony,setHarmonyScope,toggleHarmonyGroup,followGlobal,setHarmonyKeyApply,harmonySignature,nextHarmonyBoundary} from './music/HarmonyScope';
 import {applyDiagnosticMixer,readDiagnosticMaster,saveDiagnosticMixer} from "./music/DiagnosticMixerSettings";
 import {performanceNotes,quantizePerformanceNote, type NoteRange} from "./music/pitchRange";
 import { readLiveGestureControls } from "./music/liveGestureControls";
@@ -247,6 +248,22 @@ function App() {
   const [isSimulating, setIsSimulating] = useState(false);
   const [_isListening, setIsListening] = useState(false);
   const [isSmartAudioActive, setIsSmartAudioActive] = useState(false);
+  const [checkStatus,setCheckStatus]=useState<CheckStatus>({phase:'idle'});
+  const [checkHarmony,setCheckHarmony]=useState<import('./audio/AudioCheck').CheckResult|null>(null);
+  const [checkBpm,setCheckBpm]=useState<number[]>([]);
+  const onCheckStatus=(status:CheckStatus)=>{
+    setCheckStatus(status);
+    if(status.phase==='result'&&status.result){
+      if(status.result.kind==='harmony')setCheckHarmony(status.result);
+      setCheckBpm(status.result.bpm);
+    }
+  };
+  const checkRef=useRef<AudioCheck|null>(null);
+  useEffect(()=>{const check=new AudioCheck(onCheckStatus);checkRef.current=check;return()=>{check.cancel();checkRef.current=null;};},[]);
+  const startCheck=(kind:CheckKind)=>{
+    if(isSmartAudioActive){setCheckStatus({phase:'error',kind,error:'Stop continuous input before CHECK'});return;}
+    void checkRef.current?.start(kind,currentBPMRef.current);
+  };
   const [_isBPMTracking, setIsBPMTracking] = useState(false);
   const [detectedKey, setDetectedKey] = useState<string | null>(null);
   const [detectedNote, setDetectedNote] = useState<string | null>(null);
@@ -1553,6 +1570,13 @@ function App() {
     const before=historyBefore();if(harmonyRef.current.scope==='all'){scaleModeRef.current='manual';setScaleMode('manual');}
     commitHarmony(editHarmony(harmonyRef.current,activeTrackRef.current,'scale',scale),true,false);historyAfter(before,'Scale');
   };
+  const acceptCheckHarmony=(root:string,scale:string)=>{
+    const current=harmonyRef.current,next=applyCheckHarmony(current,activeTrackRef.current,root,scale);
+    if(next===current)return;
+    const before=historyBefore();
+    if(current.scope==='all'){keyModeRef.current='manual';scaleModeRef.current='manual';setKeyMode('manual');setScaleMode('manual');}
+    commitHarmony(next,true,false);historyAfter(before,'CHECK Harmony');
+  };
   const handleCamelotChange=(key:string)=>setManualKey(key);
 
   const handleLaunchSurge = async () => {
@@ -2172,7 +2196,7 @@ function App() {
       pendingVoice={voicePending.current.get(activeTrack)} presetNames={canUseSurge?surgeNames:internalPresetNames} presetIndex={canUseSurge?surgePreset:internalPresetIndex} externalMidi={Boolean(canUseExternalMidi)} engine={audioLayerMode} engineBusy={surgeBusy} engineError={surgeError} onSelectEngine={mode=>{void selectAudioEngine(mode);}} adsr={adsrDebug} arp={arpGrooveDebug} arpSettings={arpSettings} effectiveArpRate={effectiveArpRate} onArpSettings={changeArpSettings}
       masterOutput={masterOutput} masterMuted={masterMuted} onReadStereoMeter={()=>nativeMeter.current?.master??null} onMasterOutput={level => updateMasterOutput(level, masterMuted)} onMasterMute={() => updateMasterOutput(masterOutput, !masterMuted)}
       onStart={() => {stereoBusRef.current?.resume();setIsSimulating(false); void startTracking();}} onStop={() => {void stopTracking();}}
-      onSmartAudio={() => {void toggleSmartAudio();}} onSwap={() => changeHands(!isLeftHandNotes)} onFrameSize={setFrameSize}
+      onSmartAudio={() => {void toggleSmartAudio();}} checkStatus={checkStatus} harmonyCheckResult={checkHarmony} bpmCheckResults={checkBpm} onCheck={isTauri()?startCheck:undefined} onAcceptCheckHarmony={acceptCheckHarmony} onAcceptCheckBpm={setManualTempo} onCancelCheck={()=>checkRef.current?.cancel()} onSwap={() => changeHands(!isLeftHandNotes)} onFrameSize={setFrameSize}
       octave={toneSettings.octave} onOctave={changeOctave} noteRange={toneSettings.range} onNoteRange={changeRange} toneOpen={toneOpen} onToneOpen={editTone} onTonePreview={previewTone} toneValues={liveTone}
       toneMapping={toneSettings.mapping[toneEngine]} onToneParameter={(k,v)=>editToneParameter(toneEngine,canUseSurge?surgePreset:internalPresetIndex,k,v)} onToneMapping={(axis,v)=>editMapping(toneEngine,axis,v)}
       onSelectKey={setManualKey} onSelectScale={setManualScale} onKeyMode={mode => {const before=historyBefore();keyModeRef.current=mode;setKeyMode(mode);historyAfter(before,'Key mode');}}

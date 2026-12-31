@@ -74,3 +74,21 @@ export function nextHarmonyBoundary(clock:{frame:number;step:number;bpm:number},
  const beat=Math.ceil(steps/4)*4;
  return Math.round(clock.frame+(beat-clock.step)*720000/clock.bpm);
 }
+
+/** Apply a user-confirmed CHECK hypothesis as one edit. Never call from analysis.
+ * SHIFT keeps relative centers and deliberately different scale modes; UNIFY
+ * changes both fields in all selected lanes. No edit when selection is empty. */
+export function applyCheckHarmony(state:HarmonyState,active:number,root:string,scale:string):HarmonyState{
+ const def=SCALES_DB.find(s=>s.name===scale);
+ if(!def||!Object.values(CAMELOT_TO_KEY).includes(root))return state;
+ const ctx=contextHarmony(state,active);if(!ctx.targets.length)return state;
+ const ints=def.intervals;
+ const ring=ints.includes(3)&&!ints.includes(4)?'A':ints.includes(4)&&!ints.includes(3)?'B':ctx.reference.camelot.slice(-1);
+ const key=Object.keys(CAMELOT_TO_KEY).find(k=>k.endsWith(ring)&&getNoteSemitone(CAMELOT_TO_KEY[k])===getNoteSemitone(root));
+ if(!key)return state;
+ const shifted=editHarmony(state,active,'camelot',key);
+ if(state.keyApply==='unify'||state.scope==='track')return editHarmony(shifted,active,'scale',scale);
+ const matching=new Set(ctx.targets.filter(i=>trackHarmony(state,i).scale===ctx.reference.scale));
+ if(state.scope==='all')return {...shifted,global:{...shifted.global,scale},overrides:shifted.overrides.map((o,i)=>{if(!matching.has(i))return o;const next={...o};delete next.scale;return next;})};
+ return {...shifted,overrides:shifted.overrides.map((o,i)=>matching.has(i)?{...o,scale}:o)};
+}

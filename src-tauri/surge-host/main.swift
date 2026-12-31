@@ -4,6 +4,69 @@ import AudioToolbox
 import Darwin
 import CryptoKit
 
+// CHECK's capture-only mode exits before any synth/output graph is constructed.
+// The queue owns a bounded mono PCM buffer; no playback/monitoring connection.
+final class CheckInputBuffer {
+    let limit:Int
+    let lock=NSLock()
+    var data=Data()
+    var error:OSStatus=noErr
+    init(_ limit:Int){self.limit=limit;data.reserveCapacity(limit)}
+    func receive(_ queue:AudioQueueRef,_ buffer:AudioQueueBufferRef){
+        lock.lock()
+        let n=min(Int(buffer.pointee.mAudioDataByteSize),limit-data.count)
+        if n>0{data.append(buffer.pointee.mAudioData.assumingMemoryBound(to:UInt8.self),count:n)}
+        let done=data.count>=limit
+        lock.unlock()
+        if !done{
+            let result=AudioQueueEnqueueBuffer(queue,buffer,0,nil)
+            if result != noErr {lock.lock();error=result;lock.unlock()}
+        }
+    }
+    func snapshot()->(Int,OSStatus){lock.lock();defer{lock.unlock()};return(data.count,error)}
+}
+func checkInput(_ seconds:Double) throws -> Data {
+    guard seconds.isFinite,seconds>=8,seconds<=24 else{throw HostError.invalid("CHECK capture duration")}
+    let sampleRate=48000.0
+    var format=AudioStreamBasicDescription(mSampleRate:sampleRate,mFormatID:kAudioFormatLinearPCM,mFormatFlags:kAudioFormatFlagIsFloat|kAudioFormatFlagIsPacked,mBytesPerPacket:4,mFramesPerPacket:1,mBytesPerFrame:4,mChannelsPerFrame:1,mBitsPerChannel:32,mReserved:0)
+    let input=CheckInputBuffer(Int(seconds*sampleRate)*4)
+    var queue:AudioQueueRef?
+    let status=AudioQueueNewInput(&format,{ user,q,b,_,_,_ in
+        guard let user=user else{return}
+        Unmanaged<CheckInputBuffer>.fromOpaque(user).takeUnretainedValue().receive(q,b)
+    },Unmanaged.passUnretained(input).toOpaque(),nil,nil,0,&queue)
+    guard status==noErr,let q=queue else{throw HostError.invalid("CHECK microphone queue: \(status)")}
+    defer{AudioQueueStop(q,true);AudioQueueDispose(q,true)}
+    for _ in 0..<4 {
+        var b:AudioQueueBufferRef?
+        let allocated=AudioQueueAllocateBuffer(q,4096*4,&b)
+        guard allocated==noErr,let b=b else{throw HostError.invalid("CHECK microphone buffer: \(allocated)")}
+        let enqueued=AudioQueueEnqueueBuffer(q,b,0,nil)
+        guard enqueued==noErr else{throw HostError.invalid("CHECK microphone enqueue: \(enqueued)")}
+    }
+    let started=AudioQueueStart(q,nil)
+    guard started==noErr else{throw HostError.invalid("CHECK microphone start: \(started)")}
+    let end=Date(timeIntervalSinceNow:seconds+8)
+    while Date()<end {
+        let (count,error)=input.snapshot()
+        guard error==noErr else{throw HostError.invalid("CHECK microphone: \(error)")}
+        if count>=input.limit {AudioQueueStop(q,true);input.lock.lock();defer{input.lock.unlock()};return input.data}
+        Thread.sleep(forTimeInterval:0.02)
+    }
+    throw HostError.invalid("CHECK microphone timed out")
+}
+if CommandLine.arguments.count==3,CommandLine.arguments[1]=="--check-capture" {
+    do{
+        guard let seconds=Double(CommandLine.arguments[2]) else{throw HostError.invalid("CHECK capture duration")}
+        let data=try checkInput(seconds)
+        FileHandle.standardOutput.write(data)
+        exit(0)
+    }catch{
+        FileHandle.standardError.write(Data(("CHECK capture failed: \(error)\n").utf8))
+        exit(1)
+    }
+}
+
 // Pulse MIT host of an independently installed Audio Unit. No Surge binary or code included.
 func fourCC(_ s: String) -> UInt32 { s.utf8.reduce(0) { ($0 << 8) | UInt32($1) } }
 enum HostError: Error { case unavailable, parameter(String), invalid(String), render }

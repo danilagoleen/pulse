@@ -82,7 +82,8 @@ describe('Pulse A2',()=>{
     expect(screen.getByText('Ladder Bass')).toBeTruthy();
     expect(screen.getByRole('button',{name:'Mute output'})).toBeTruthy();
     expect(screen.getByText('Y · output cutoff')).toBeTruthy();
-    expect(screen.getByText('Y · legato (up) ↔ ARP (down)',{exact:false})).toBeTruthy();
+    expect(screen.getByRole('img',{name:/Notes gesture axes: X pitch low to high; Y up legato, down ARP/})).toBeTruthy();
+    expect(screen.queryByText('Waiting for hand')).toBeNull();expect(screen.queryByText('Pitch / notes')).toBeNull();
     fireEvent.change(screen.getByRole('combobox',{name:'Sound engine'}),{target:{value:'internal'}});
     expect(onSelectEngine).toHaveBeenCalledWith('internal');
   });
@@ -195,6 +196,7 @@ it('places sequence transport below tempo, and shows 256 as 16 groups plus 16 de
  const {container}=render(<PerformanceA2 {...p} loop={loop}/>);
  const rec=screen.getByRole('button',{name:'Record gesture loop'});expect(screen.getByRole('region',{name:'Performance transport'}).contains(rec)).toBe(true);expect(screen.getAllByLabelText('Sequence length')).toHaveLength(1);expect(screen.queryByLabelText('Sequence quick length')).toBeNull();
  const timer=screen.getByTestId('sequence-timer');expect(timer.querySelectorAll('[data-sequence-group]')).toHaveLength(16);expect(timer.querySelectorAll('[data-sequence-tick]')).toHaveLength(16);
+ expect(screen.getByRole('region',{name:'Tempo'}).contains(screen.getByLabelText('Current sequence step'))).toBe(true);expect(screen.getByLabelText('Current sequence step').textContent).toBe('20/256');
  expect(timer.querySelector('[data-sequence-group="1"]')?.getAttribute('data-current')).toBe('true');expect(timer.querySelector('[data-sequence-tick="3"]')?.getAttribute('data-current')).toBe('true');
  const trail=screen.getByTestId('sequence-trail');const cells=trail.querySelectorAll('[data-sequence-cell]');expect(cells).toHaveLength(2);expect(Number(cells[0].getAttribute('fill-opacity'))).toBeGreaterThan(Number(cells[1].getAttribute('fill-opacity')));expect(trail.querySelectorAll('text')).toHaveLength(0);
  expect(container.querySelector('.a2-wide-status')?.contains(rec)).toBe(false);
@@ -253,3 +255,23 @@ it('Solo highlights a monitored contour without changing the edit controls',()=>
 });
 
  it('shows a pending voice without replacing the sounding identity; clears on adoption',()=>{const p={...props(),presetNames:['Current','Upcoming'],presetIndex:0,onOpenVoice:vi.fn(),pendingVoice:{index:1,preparing:false}};const {rerender}=render(<PerformanceA2 {...p}/>);expect(screen.getByText('Current')).toBeTruthy();expect(screen.getByText('→ Upcoming')).toBeTruthy();expect(screen.getByRole('status',{name:'Waiting for next pattern: Upcoming'})).toBeTruthy();rerender(<PerformanceA2 {...p} presetIndex={1} pendingVoice={undefined}/>);expect(screen.queryByText('→ Upcoming')).toBeNull();expect(screen.getByText('Upcoming')).toBeTruthy()});
+
+describe('CHECK advisory controls',()=>{
+ it('two explicit checks, one-click independent actions and no legacy status text',()=>{
+  const p={...props(),onCheck:vi.fn(),onCancelCheck:vi.fn(),onAcceptCheckHarmony:vi.fn(),onAcceptCheckBpm:vi.fn(),checkStatus:{phase:'idle' as const}};
+  const {rerender}=render(<PerformanceA2 {...p}/>);
+  fireEvent.click(screen.getByRole('button',{name:'BPM Check'}));
+  fireEvent.click(screen.getByRole('button',{name:'Harmony Check'}));
+  expect(p.onCheck.mock.calls).toEqual([['bpm'],['harmony']]);
+  expect(screen.getByLabelText('Harmony candidates').querySelectorAll('.a2-check-placeholder')).toHaveLength(3);expect(screen.getByLabelText('BPM candidates').querySelectorAll('.a2-check-placeholder')).toHaveLength(3);expect(screen.queryByText('Default tempo')).toBeNull();expect(screen.queryByText('Tempo pulse · not synced')).toBeNull();expect(screen.queryByText('CHECK · idle')).toBeNull();
+  expect(p.onAutoTempo).not.toHaveBeenCalled();expect(p.onSelectScale).not.toHaveBeenCalled();expect(p.onSmartAudio).not.toHaveBeenCalled();
+  rerender(<PerformanceA2 {...p} checkStatus={{phase:'capture',kind:'harmony'}}/>);
+  expect((screen.getByRole('button',{name:'BPM Check'}) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button',{name:'Harmony Check'}));expect(p.onCancelCheck).toHaveBeenCalledOnce();
+  const result={kind:'harmony' as const,state:'advisory' as const,candidates:[{root:'D',scale:'Dorian',notes:[2,4,5,7,9,11,0],fit:97}],heard:[0,2,4,5,7],bpm:[60,120,240],agreement:false};
+  rerender(<PerformanceA2 {...p} checkStatus={{phase:'result',kind:'harmony',result}} harmonyCheckResult={result} bpmCheckResults={result.bpm}/>);
+  expect(screen.getByLabelText('Harmony candidates').querySelectorAll('.a2-check-chip,.a2-check-placeholder')).toHaveLength(3);expect(screen.getByRole('button',{name:'Harmony Check'}).parentElement?.contains(screen.getByLabelText('Detected pitch classes'))).toBe(true);expect(screen.getByLabelText('Note fit 97 percent').tagName).toBe('SMALL');expect(screen.getByLabelText('BPM candidates').querySelectorAll('.a2-check-chip')).toHaveLength(3);fireEvent.click(screen.getByRole('button',{name:'Apply D Dorian'}));expect(p.onAcceptCheckHarmony).toHaveBeenCalledWith('D','Dorian');expect(p.onAcceptCheckBpm).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button',{name:'Apply 60 BPM'}));expect(p.onAcceptCheckBpm).toHaveBeenCalledWith(60);expect(p.onAcceptCheckHarmony).toHaveBeenCalledOnce();
+  expect(p.onSelectKey).not.toHaveBeenCalled();expect(p.onSelectScale).not.toHaveBeenCalled();
+ });
+});

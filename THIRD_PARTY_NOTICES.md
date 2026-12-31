@@ -6,6 +6,8 @@ MediaPipe Hands 0.4.1675469240 is Apache-2.0 according to official npm metadata 
 
 Surge XT and Dexed are separately installed GPLv3 plug-ins, not included with PULSE. See https://github.com/surge-synthesizer/surge and https://github.com/asb2m10/dexed.
 
+The optional local CHECK runtime uses separately obtained Python packages (NumPy, PyTorch and Dettato, whose installed 2.0.0 package declares Apache-2.0). None of these packages, their dependencies or model weights are bundled or redistributed. See [local CHECK setup](scripts/check-local.md).
+
 | Component | License metadata | Source | Local texts |
 |---|---|---|---|
 | @acemir/cssom 0.9.31 [dev] | MIT | acemir/CSSOM | LICENSE.txt [e539937c489c4928] |

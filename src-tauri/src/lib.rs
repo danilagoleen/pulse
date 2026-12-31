@@ -1,5 +1,6 @@
 mod surge_host;
 mod project_file;
+mod check;
 use midir::{MidiOutput, MidiOutputConnection, MidiOutputPort};
 #[cfg(target_os = "macos")]
 use midir::os::unix::VirtualOutput;
@@ -1160,11 +1161,13 @@ pub fn run() {
             }
         })
         .manage(project_file::ProjectFiles::default())
+        .manage(check::CheckState::default())
         .manage(MidiState::new())
         .manage(VstRackState::new())
         .manage(surge_host::SurgeHostState::default())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
+            check::check_capture,check::check_analyze,check::check_cancel,
             project_file::project_save,project_file::project_choose_open,project_file::project_accept_open,project_file::project_new,project_file::project_resume,project_file::project_confirm_unsaved,
             open_mixer,
             open_voice,
