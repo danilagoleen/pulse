@@ -18,7 +18,7 @@ Harmony is part of the instrument, not an animation added afterwards. A circle o
 
 ## Get PULSE
 
-This 0.15.6 source release is available now. The tested Apple silicon DMG is not attached to this release; the binary distribution review is separate. The built-in instrument and camera tracking do not require an external synthesizer.
+PULSE 0.15.6 is available as source and as a [macOS Apple silicon DMG preview](https://github.com/danilagoleen/pulse/releases/tag/v0.15.6). Download the [DMG](https://github.com/danilagoleen/pulse/releases/download/v0.15.6/PULSE_0.15.6_aarch64_preview.dmg) and [SHA-256 checksum](https://github.com/danilagoleen/pulse/releases/download/v0.15.6/PULSE_0.15.6_aarch64_preview.sha256). The [binary notice verification](https://github.com/danilagoleen/pulse/releases/download/v0.15.6/BINARY_NOTICE_VERIFICATION.md) is included in the release. The built-in instrument and camera tracking do not require an external synthesizer.
 
 1. Download the DMG from the official GitHub Releases page and compare its SHA-256 checksum with the value published alongside it.
 2. Open the DMG and drag PULSE into Applications.
