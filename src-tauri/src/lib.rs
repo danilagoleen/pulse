@@ -1,6 +1,7 @@
 mod surge_host;
 mod project_file;
 mod check;
+mod jam_mcp;
 use midir::{MidiOutput, MidiOutputConnection, MidiOutputPort};
 #[cfg(target_os = "macos")]
 use midir::os::unix::VirtualOutput;
@@ -1136,6 +1137,7 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             project_file::install_menu(app.handle())?;
+            if let Err(e)=jam_mcp::start(app.handle().clone()){eprintln!("PULSE Jam MCP: {e}");}
             if let Some(window) = app.get_webview_window("main") {
                 if let Some(monitor) = window.current_monitor().ok().flatten().or_else(|| window.primary_monitor().ok().flatten()) {
                     let area = monitor.work_area();
@@ -1162,12 +1164,13 @@ pub fn run() {
         })
         .manage(project_file::ProjectFiles::default())
         .manage(check::CheckState::default())
+        .manage(jam_mcp::JamMcp::default())
         .manage(MidiState::new())
         .manage(VstRackState::new())
         .manage(surge_host::SurgeHostState::default())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
-            check::check_capture,check::check_analyze,check::check_cancel,
+            check::check_capture,check::check_analyze,check::check_cancel,check::check_auto_start,check::check_auto_stop,check::check_auto_read,check::check_auto_tap,jam_mcp::jam_reply,
             project_file::project_save,project_file::project_choose_open,project_file::project_accept_open,project_file::project_new,project_file::project_resume,project_file::project_confirm_unsaved,
             open_mixer,
             open_voice,

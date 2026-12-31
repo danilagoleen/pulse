@@ -164,7 +164,11 @@ it('twelve tracks run concurrently and their independent stored lengths and mix 
  await act(async()=>{fireEvent.change(screen.getByLabelText('Active track'),{target:{value:'11'}});});
  expect((screen.getByLabelText('Sequence length') as HTMLInputElement).value).toBe('24');
  fireEvent.click(screen.getByRole('button',{name:'Solo selected track'}));expect(notes.mix.mock.calls.some(c=>c[0]===0&&c[2]===true)).toBe(true);
- expect(screen.getByRole('option',{name:/Track 12.*S/})).toBeTruthy();
+ expect(screen.getByRole('button',{name:'Solo selected track'}).getAttribute('aria-pressed')).toBe('true');
+ const soloWarning=screen.getByLabelText('Solo: 1 selected tracks · Track 12');
+ expect(soloWarning.textContent).toBe('S12');expect(soloWarning.getAttribute('data-active')).toBe('true');
+ expect(soloWarning.getAttribute('title')).toBe('Solo: Track 12');
+ expect((screen.getByLabelText('Active track') as HTMLSelectElement).selectedOptions[0].textContent).toMatch(/^Track 12(?: · saved| ▶)?$/);
  const {initialDeck}=await import('../music/TrackDeck');const {applyDiagnosticMixer}=await import('../music/DiagnosticMixerSettings');
  const saved=applyDiagnosticMixer(initialDeck());expect(saved[11].solo).toBe(true);
  expect(saved.map(t=>t.sequence!.length)).toEqual(old.map(t=>t.sequence.length));

@@ -293,11 +293,10 @@
 .a2-wide .a2-console-voice-row .a2-footer-readout{padding-left:5px;flex:0 0 auto}
 .a2-console-voice-row .a2-footer-readout select{max-width:90px;font-size:10px;padding:2px}
 .a2-console-left .a2-mini-mixer{border-right:0;padding-right:0;gap:3px;flex-wrap:wrap;min-height:25px}
-.a2-console-left .a2-mini-mixer select{min-width:120px;width:120px;max-width:120px;flex:0 0 120px;margin-right:4px}
-.a2-console-left .a2-mini-mixer select:focus-visible{outline:2px solid #d4d6d9;outline-offset:2px;box-shadow:0 0 8px #ffffff33}
+.a2-console-left .a2-mini-mixer select{min-width:75px;width:85px;max-width:95px;flex:0 1 85px}
 .a2-console-left .a2-mini-mixer .a2-kicker{font-size:9px}
-.a2-console-left .a2-mini-mixer .a2-pitch-overlap,.a2-console-left .a2-mini-mixer .a2-solo-badge{position:absolute;pointer-events:none;left:0;bottom:0;transform:translateY(100%);z-index:1;background:#17191c;border-radius:3px}
-.a2-console-left .a2-mini-mixer{position:relative}.a2-console-left .a2-mini-mixer .a2-solo-badge{left:auto;right:0}
+.a2-console-left .a2-mini-mixer .a2-pitch-overlap{position:absolute;pointer-events:none;left:0;bottom:0;transform:translateY(100%);z-index:1;background:#17191c;border-radius:3px}
+.a2-console-left .a2-mini-mixer{position:relative}
 .a2-wide .a2-console-center .a2-loop-transport{flex:none;border:0;padding:0;gap:4px;flex-direction:column;flex-wrap:nowrap;justify-content:center;align-items:center;width:100%}
 .a2-console-buttons{display:flex;align-items:center;justify-content:center;gap:7px}
 .a2-console-buttons button{min-height:32px;padding:5px 10px;font-size:12px;white-space:nowrap}
@@ -331,3 +330,41 @@
 .a2-wide .a2-console-right .a2-step-position{font-size:11px;white-space:nowrap;font-variant-numeric:tabular-nums;min-width:5.5ch;text-align:right;color:#d4d5d7;margin-left:3px}
 .a2-wide .a2-console-right .a2-tempo-tools{gap:3px}
 .a2-wide .a2-console-center .a2-sequence-status:empty{visibility:hidden}
+
+/* Selected track: Voice and Engine share the first row. Track, its MCP
+   permission and mix controls share the second; spacing, not an internal
+   separator, distinguishes the independent Engine control. */
+.a2-wide .a2-transport.a2-console{grid-template-columns:minmax(360px,1.2fr) minmax(0,2fr) minmax(218px,1fr)}
+.a2-console-left{display:grid;grid-template-columns:120px minmax(0,1fr) 84px;grid-template-areas:"voice voice engine" "track track track" "check check check";grid-template-rows:auto auto auto;column-gap:8px;row-gap:4px;align-content:center;align-items:center}
+.a2-console-left .a2-console-voice-row{grid-area:voice;min-width:0}
+.a2-console-left .a2-console-voice-row .a2-voice{width:100%;flex-wrap:nowrap}
+.a2-console-left .a2-voice-name{justify-content:flex-start}
+.a2-console-left .a2-console-engine{grid-area:engine;min-width:0;display:flex;flex-direction:column;gap:4px;border:0;padding:0;align-self:center;justify-content:center}
+.a2-wide .a2-console-engine .a2-footer-readout{border:0;padding:0;gap:3px;min-width:0;width:100%;flex:0 0 auto}
+.a2-console-engine .a2-footer-readout select{width:100%;max-width:100%;font-size:10px;padding:2px}
+/* The main tiny track switches are monochrome; yellow remains a useful Solo
+   alert in the existing Engine caption corner, not a floating bottom badge. */
+.a2-console-left .a2-track-mix-controls button[aria-pressed=true]{color:#fff;background:#383b40;border-color:#b5b8bc}
+.a2-engine-caption{display:flex;align-items:center;justify-content:space-between;gap:4px;width:100%;min-width:0}
+.a2-console-engine .a2-solo-badge{flex:none;min-width:3ch;text-align:right;white-space:nowrap;font-size:10px;font-variant-numeric:tabular-nums;color:#f4cd79;visibility:hidden}
+.a2-console-engine .a2-solo-badge[data-active=true]{visibility:visible}
+
+.a2-shell .a2-jam-track-toggle{width:auto;min-width:60px;min-height:23px;padding:3px 4px;font-size:10px;font-weight:600;letter-spacing:.02em;color:#bdc0c5;border-color:#53565a;background:#202225}
+.a2-shell .a2-jam-track-toggle[aria-pressed=true]{color:#fff;border-color:#b5b8bc;background:#383b40}
+.a2-console-left .a2-mini-mixer{grid-area:track;display:flex;flex-wrap:nowrap;gap:8px;align-items:center;min-height:25px}
+.a2-console-left .a2-mini-mixer select{width:120px;min-width:120px;max-width:120px;flex:none;font-size:11px}
+.a2-track-mix-controls{display:flex;align-items:center;min-width:0;gap:4px;white-space:nowrap}
+.a2-console-left .a2-mini-mixer .a2-kicker{flex:none}
+.a2-console-left .a2-mini-mixer button{flex:none}
+.a2-console-left button:focus-visible,.a2-console-left select:focus-visible,.a2-console-left .a2-track-gain:focus-visible{outline:2px solid #e3e5e9;outline-offset:2px}
+.a2-jam-check-source{grid-area:check;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:10px;line-height:1.2;color:#b6bac1}
+@media(max-width:1100px){.a2-wide .a2-transport.a2-console{grid-template-columns:minmax(360px,1.25fr) minmax(0,1.3fr) minmax(205px,1fr)}}
+@media(max-width:820px){.a2-wide .a2-transport.a2-console{grid-template-columns:1fr;gap:8px}.a2-console-left,.a2-console-right{padding:0;border:0}.a2-console-center{border-top:1px solid #414449;border-bottom:1px solid #414449;padding:5px 0}.a2-wide .a2-console-right .a2-tempo{grid-template-columns:auto minmax(0,1fr)}.a2-wide .a2-console-right .a2-tempo-tools{grid-column:2;grid-row:1}.a2-shell .a2-console-right .a2-check-tempo-results{grid-column:1/-1;grid-row:2}}
+@media(max-width:410px){.a2-console-left{grid-template-columns:minmax(0,1fr) 84px;grid-template-areas:"voice engine" "track track" "check check"}.a2-console-left .a2-mini-mixer{display:flex;flex-wrap:wrap;gap:5px}}
+
+/* Global advisory microphone session, intentionally independent of native pulse. */
+.a2-wide .a2-console-right .a2-auto-listen{grid-column:1/-1;grid-row:3;display:flex;align-items:center;gap:6px;min-width:0;max-width:100%}
+.a2-auto-listen button{font-size:9px;line-height:1;min-height:20px;padding:3px 6px;white-space:nowrap}
+.a2-auto-listen button[aria-pressed=true]{border-color:#c7cbd0;background:#d5d7d9;color:#191b1d}
+.a2-auto-listen small{font-size:9px;color:#b9bdc4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+@media(min-width:821px) and (max-width:1100px){.a2-wide .a2-console-right .a2-auto-listen{grid-row:4}}

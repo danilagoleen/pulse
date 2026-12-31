@@ -1,5 +1,5 @@
 """Silent native graph plus independent real mic CHECK; no deck or audio file."""
-import json,pathlib,subprocess,threading,queue,time,statistics
+import json,pathlib,subprocess,threading,queue,time,statistics,sys
 host=pathlib.Path(__file__).resolve().parents[1]/"src-tauri/binaries/pulse-au-host-aarch64-apple-darwin"
 layout=[dict(engine="surge" if i==0 else "internal",preset=0) for i in range(12)]
 p=subprocess.Popen([str(host),"--silent-test","--live-voices","--layout-json="+json.dumps(layout)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
@@ -30,10 +30,22 @@ try:
  while frame()<origin+48000:time.sleep(.1)
  before=time.monotonic();time.sleep(2);start=time.monotonic()
  voice_before=cmd(op="voice_status",track=0)
- subprocess.run([str(host),"--check-capture","8"],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,check=True,timeout=25)
+ # Explicit opt-in runs timing proof on the same input-only path without
+ # persisting or monitoring microphone PCM. Missing host flags is a diagnostic,
+ # not a false clock success. This never establishes physical acoustic latency.
+ timing=None
+ if "--timed" in sys.argv:
+  clock_before=cmd(op="transport_clock")
+  run=subprocess.run([str(host),"--check-capture-timed","8"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True,timeout=25)
+  header,pcm=run.stdout.split(b"\n",1);meta=json.loads(header)
+  assert len(header)<4096 and len(pcm)==8*48000*4 and meta["frames"]==8*48000
+  clock_after=cmd(op="transport_clock")
+  timing={"input":meta,"output_before":clock_before,"output_after":clock_after,"acoustic_alignment_proven":False}
+  del pcm,run
+ else:subprocess.run([str(host),"--check-capture","8"],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,check=True,timeout=25)
  end=time.monotonic();time.sleep(2);after=time.monotonic()
  voice_after=cmd(op="voice_status",track=0)
- results={"before":sample(before,start),"during":sample(start,end),"after":sample(end,after),"voice_before":voice_before,"voice_after":voice_after,"stats":cmd(op="transport_stats")["tracks"][:2]}
+ results={"before":sample(before,start),"during":sample(start,end),"after":sample(end,after),"voice_before":voice_before,"voice_after":voice_after,"timing":timing,"stats":cmd(op="transport_stats")["tracks"][:2]}
  print(json.dumps(results,indent=2),flush=True)
  assert voice_before["voice"]==voice_after["voice"] and voice_before["slot"]==voice_after["slot"]
  assert all(s["dropped"]==s["midiErrors"]==0 and s["epoch"]==1 for s in results["stats"])

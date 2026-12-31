@@ -1,3 +1,4 @@
+import {parseJamRequest,makeJamPattern,ownsJamTrack,grantJamTrack,canReplaceJamPattern,revokeEditedJamTrack,setJamHarmony,JamCheckSession,type JamCheckSource} from './music/JamMcp';
 import {AUTO_PARAMS,GlobalAutomationTake,timelinePosition,timelineValue,type AutoParam,type MixerAutomation,type MixerTimeline} from './music/MixerAutomation';
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { invoke,isTauri } from "@tauri-apps/api/core";
@@ -15,7 +16,8 @@ import {StartupTiming, type StartupStage} from "./vision/StartupTiming";
 import { Arpeggiator, type ArpRate } from "./audio/Arpeggiator";
 import {anchoredPool,resolveArpRate,type ArpSettings} from "./audio/ArpControls";
 import { ExternalMidiLayer, MidiOutputInfo } from "./audio/ExternalMidiLayer";
-import { AudioCheck, type CheckKind, type CheckStatus } from "./audio/AudioCheck";
+import { AudioCheck, rhythmFreshAtClock, type OutputClock, type CheckKind, type CheckStatus } from "./audio/AudioCheck";
+import {AutoListen,initialAutoListen} from "./audio/AutoListen";
 import { SmartAudioEngine } from "./audio/SmartAudioEngine";
 import { KeyDetector } from "./audio/KeyDetector";
 import { HandTracker, GestureState } from "./vision/HandTracker";
@@ -201,6 +203,10 @@ function App() {
   const voiceBridge=useRef<{key:()=>string;snapshot:()=>VoiceSnapshot;dispatch:(c:VoiceCommand)=>void}|null>(null);
   const mixerBridge=useRef<{snapshot:()=>MixerSnapshot;dispatch:(c:MixerCommand)=>void}|null>(null);
   const activeTrackRef=useRef(0);
+  const jamGrants=useRef(new Map<number,GestureSequence|null>());
+  const [,refreshJamGrants]=useState(0);
+  const jamBridge=useRef<((request:unknown)=>Promise<unknown>)|null>(null);
+
   const voicesRef=useRef<TrackVoiceRuntime[]>([]);
   const stereoBusRef=useRef<StereoBus|null>(null);
   const nativeMeter=useRef<{clockFrame?:number;transport?:{position:number;cycle:number;length:number;epoch:number;note:number;bpm?:number}[];tracks:(StereoReading|null)[];master:StereoReading|null;render:{steadyGapFrames:number;steadyMisses:number;errors:number;frames:number;gapFrames:number;misses:number;maxRenderMs:number}}|null>(null);
@@ -251,18 +257,53 @@ function App() {
   const [checkStatus,setCheckStatus]=useState<CheckStatus>({phase:'idle'});
   const [checkHarmony,setCheckHarmony]=useState<import('./audio/AudioCheck').CheckResult|null>(null);
   const [checkBpm,setCheckBpm]=useState<number[]>([]);
+  const [checkSource,setCheckSource]=useState<JamCheckSource|undefined>();
+  const jamCheck=useRef(new JamCheckSession());
+  const continuousInputStarting=useRef(false);
+  const checkRef=useRef<AudioCheck|null>(null);
+  const [autoSnapshot,setAutoSnapshot]=useState(initialAutoListen);
+  const autoListen=useRef<AutoListen|null>(null);
+  useEffect(()=>{const listener=new AutoListen(setAutoSnapshot);autoListen.current=listener;return()=>{autoListen.current=null;void listener.stop().catch(()=>{});};},[]);
+  const toggleAutoListen=()=>{
+    const listener=autoListen.current;if(!listener)return;
+    if(listener.active){void listener.stop().catch(error=>setTrackError('AUTO stop: '+String(error)));return;}
+    if(!isReady||jamCheck.current.busy||isSmartAudioActive||continuousInputStarting.current){setTrackError('Stop CHECK or continuous input before AUTO Listen.');return;}
+    setTrackError(null);void listener.start();
+  };
+  const autoActive=autoSnapshot.enabled;
+
+  const cancelRevokedCheck=()=>{
+    const actor=jamCheck.current.source;
+    if(jamCheck.current.busy&&actor?.source==='mcp'&&actor.track!==undefined&&!ownsJamTrack(jamGrants.current,actor.track-1,deckRef.current[actor.track-1]?.sequence??null)){
+      checkRef.current?.cancel();return true;
+    }
+    return false;
+  };
   const onCheckStatus=(status:CheckStatus)=>{
+    if(status.phase!=='idle'&&cancelRevokedCheck())return;
+    if(!jamCheck.current.update(status))return;
     setCheckStatus(status);
     if(status.phase==='result'&&status.result){
       if(status.result.kind==='harmony')setCheckHarmony(status.result);
       setCheckBpm(status.result.bpm);
     }
   };
-  const checkRef=useRef<AudioCheck|null>(null);
   useEffect(()=>{const check=new AudioCheck(onCheckStatus);checkRef.current=check;return()=>{check.cancel();checkRef.current=null;};},[]);
-  const startCheck=(kind:CheckKind)=>{
-    if(isSmartAudioActive){setCheckStatus({phase:'error',kind,error:'Stop continuous input before CHECK'});return;}
-    void checkRef.current?.start(kind,currentBPMRef.current);
+  useEffect(()=>{cancelRevokedCheck();},[deck]);
+  const startCheck=(kind:CheckKind,source:JamCheckSource={source:'manual'})=>{
+    if(isSmartAudioActive||continuousInputStarting.current||autoListen.current?.active)throw Error('Stop AUTO Listen or continuous input before CHECK');
+    const check=checkRef.current;if(!check)throw Error('CHECK unavailable');
+    const ticket=jamCheck.current.begin(kind,source);
+    setCheckSource(source);
+    if(kind==='harmony')setCheckHarmony(null);
+    setCheckBpm([]);
+    void check.start(kind,currentBPMRef.current).catch(error=>onCheckStatus({phase:'error',kind,error:String(error)})).finally(()=>{
+      if(jamCheck.current.finish(ticket.requestId))setCheckStatus({phase:'error',kind,error:'CHECK ended without a result'});
+    });
+    return ticket;
+  };
+  const manualCheck=(kind:CheckKind)=>{
+    try{startCheck(kind);}catch(error){if(!jamCheck.current.busy)setCheckStatus({phase:'error',kind,error:String(error)});}
   };
   const [_isBPMTracking, setIsBPMTracking] = useState(false);
   const [detectedKey, setDetectedKey] = useState<string | null>(null);
@@ -547,7 +588,9 @@ function App() {
   };
   const changeTrackData=(id:number,patch:Partial<TrackData>,record=true,group?:string)=>{
     const fields=Object.keys(patch).filter(k=>k!=='solo'),before=record&&fields.length?historyBefore():null;
-    const next=deckRef.current.map((t,i)=>i===id?{...t,...patch}:t);deckRef.current=next;setDeck(next);
+    const old=deckRef.current[id],next=deckRef.current.map((t,i)=>i===id?{...t,...patch}:t);
+    if(record&&old&&next[id])revokeEditedJamTrack(jamGrants.current,id,next[id].sequence,patch.length!==undefined&&patch.length!==old.length);
+    deckRef.current=next;setDeck(next);
     if(Object.keys(patch).some(k=>["level","pan","muted","solo"].includes(k)))saveDiagnosticMixer(next,masterRef.current);
     historyAfter(before,fields.join(" / ")+" · Track "+(id+1),group??(fields.length===1&&["level","pan"].includes(fields[0])?id+":"+fields[0]:undefined));
   };
@@ -1297,6 +1340,8 @@ function App() {
       feedbackSessionStartedAtRef.current = null;
       lockedBpmRef.current = 120;
     } else {
+      if(jamCheck.current.busy||continuousInputStarting.current||autoListen.current?.active){setTrackError('Stop AUTO Listen or wait until CHECK completes before starting continuous input.');return;}
+      continuousInputStarting.current=true;
       setDetectedNote(null);
       setDetectedKey(null);
       setDetectedNotes([]);
@@ -1305,7 +1350,7 @@ function App() {
       feedbackSessionStartedAtRef.current = Date.now();
       feedbackSessionIdRef.current = createFeedbackSessionId();
       
-      await smartAudioRef.current?.start({
+      try{await smartAudioRef.current?.start({
         onBPM: (bpm, beat, confidence) => {
           beatPhaseRef.current = beat;
           const target = Math.min(Math.max(bpm, DEFAULT_BPM_LOCK_POLICY.minBpm), DEFAULT_BPM_LOCK_POLICY.maxBpm);
@@ -1537,6 +1582,7 @@ function App() {
           setPredictedKey(predicted);
         }
       });
+      }finally{continuousInputStarting.current=false;}
       setIsSmartAudioActive(true);
     }
   };
@@ -1907,6 +1953,7 @@ function App() {
     if(pendingPunch.current.has(id)||loop.snapshot().pendingLength!==undefined){setTrackError('Wait for the pending length/recorded plan to reach the native clock');return;}
     const initial=()=>captureRoles(physicalGestureRef.current,isLeftHandNotesRef.current,toneOpenRef.current);
     const begin=()=>{
+      if(jamGrants.current.delete(id)){refreshJamGrants(n=>n+1);cancelRevokedCheck();}
       loop.startRecord(initial(),true);
       if(nativePlaying.current.has(id)&&!liveTakeover.current.has(id)){
         liveTakeover.current.set(id,{misses:0,last:''});setLiveTrack(id);sendLive(id,1);
@@ -1948,6 +1995,91 @@ function App() {
     if(!loopsRef.current.some(l=>l.isRunning()))sharedRef.current?.reset();
     loop.startPlay(true);applyTrackMix();
   };
+  const toggleJamTrack=()=>{
+    const id=activeTrackRef.current,d=deckRef.current[id],loop=loopsRef.current[id];
+    if(jamGrants.current.has(id)){const owned=ownsJamTrack(jamGrants.current,id,d?.sequence??null);jamGrants.current.delete(id);refreshJamGrants(n=>n+1);cancelRevokedCheck();if(owned)return;}
+    if(!d||!loop){setTrackError('Choose a stopped track for MCP.');return;}
+    const stopped=!loop.isRunning()&&!loop.isRecording()&&!nativePlaying.current.has(id)&&!nativeStarting.current&&!recordPreparing.current&&!deckPlayPreparing.current&&!switchingEngineRef.current;
+    try{grantJamTrack(jamGrants.current,id,d.sequence,stopped);refreshJamGrants(n=>n+1);setTrackError(null);}catch(error){setTrackError((error as Error).message);}
+  };
+  const requireJamTrack=(id:number)=>{
+    if(!ownsJamTrack(jamGrants.current,id,deckRef.current[id]?.sequence??null))throw Error('Track is not assigned to MCP, or was edited by the musician');
+    if(switchingEngineRef.current||nativeStarting.current||recordPreparing.current||deckPlayPreparing.current||autoTake.current)throw Error('PULSE transport is busy; retry after it settles');
+    return deckRef.current[id];
+  };
+  jamBridge.current=async(raw)=>{
+    const c=parseJamRequest(raw);
+    if(!isReady||voicesRef.current.length!==12)throw Error('PULSE is not ready');
+    if(c.op==='state'){
+      if(!deckRef.current.some((d,id)=>ownsJamTrack(jamGrants.current,id,d.sequence)))return {enabled:false,hint:'Select a stopped track, click MCP in PULSE'};
+      const initialCheck=jamCheck.current.snapshot;
+      let freshClock:OutputClock|undefined;
+      if(initialCheck.rhythm)try{freshClock=await invoke<OutputClock>('pulse_transport_action',{command:{op:'transport_clock'}});}catch{}
+      // A local timestamp pair is advisory only, never a scheduling permission.
+      const check=jamCheck.current.snapshot;
+      if(!deckRef.current.some((d,id)=>ownsJamTrack(jamGrants.current,id,d.sequence)))return {enabled:false,hint:'Select a stopped track, click MCP in PULSE'};
+      return {enabled:true,bpm:currentBPMRef.current||120,harmony:harmonyRef.current.global,clockFrame:nativeFrame()??null,grid:{stepsPerBeat:4,beatsPerBar:4,source:'native sequencer; external rhythm advisory, no acoustic phase lock',anchor:nativeTempo.current},activeTrack:activeTrackRef.current+1,check:{...check,rhythmFreshAtRead:rhythmFreshAtClock(check.rhythm??undefined,freshClock)},autoListen:autoListen.current?.snapshot??initialAutoListen(),tracks:deckRef.current.map((d,id)=>{
+        const h=trackHarmony(harmonyRef.current,id),actual=harmonyForSound(id),loop=loopsRef.current[id]?.snapshot();
+        return {track:id+1,owned:ownsJamTrack(jamGrants.current,id,d.sequence),empty:!d.sequence,mode:loop?.mode??'idle',step:loop?.step??0,length:loop?.length??16,cycle:loop?.cycle??0,harmony:h,tonic:CAMELOT_TO_KEY[h.camelot],soundingHarmony:{...actual,tonic:CAMELOT_TO_KEY[actual.camelot]},engine:d.engine,level:d.level,muted:d.muted,playable:ownsJamTrack(jamGrants.current,id,d.sequence)?performanceNotes(h.camelot,h.scale,d.tone.octave,d.tone.range):undefined};
+      })};
+    }
+    const id=c.track,d=requireJamTrack(id),loop=loopsRef.current[id];if(!loop)throw Error('Track unavailable');
+    if(c.op==='check')return startCheck(c.kind,{source:'mcp',track:id+1});
+    if(c.op==='voices'||c.op==='voice'){
+      const v=voicesRef.current[id];if(!v||d.engine==='external')throw Error('Track voice unavailable');
+      await ensureTrackVoice(id);requireJamTrack(id);
+      const list=d.engine==='internal'?v.synth.getPresetNames().map((name,index)=>({index,name,category:'Internal'})):v.surge.voiceCatalog().filter(e=>!requiresAudioInput(e)).map(({index,name,category})=>({index,name,category}));
+      const current=d.engine==='surge'?d.tone.surgePreset:d.engine==='dexed'?d.tone.dexedPreset:d.tone.internalPreset;
+      if(c.op==='voices')return {track:id+1,engine:d.engine,current,voices:list.slice(0,3500)};
+      if(!list.some(e=>e.index===c.index))throw Error('Voice unavailable or requires audio input');
+      if(current===c.index)return {track:id+1,voice:current};
+      if(nativePlaying.current.has(id)&&d.engine==='surge'&&v.surge.supportsLiveVoice()){
+        await queueLiveVoice(id,c.index);const pending=voicePending.current.get(id);if(!pending&&deckRef.current[id].tone.surgePreset!==c.index)throw Error('Voice selection failed');return {track:id+1,queued:c.index};
+      }
+      if(nativePlaying.current.size||loopsRef.current.some(l=>l.isRunning()||l.isRecording())||activeTrackRef.current!==id)throw Error('For idle voice selection, select the assigned track and stop all playback; live Surge switch is only for its own playing lane');
+      await selectAudioEngine(d.engine,c.index);
+      const after=deckRef.current[id].tone,selected=d.engine==='surge'?after.surgePreset:d.engine==='dexed'?after.dexedPreset:after.internalPreset;
+      if(selected!==c.index)throw Error('Voice selection failed');return {track:id+1,voice:selected};
+    }
+    if(c.op==='load'){
+      if(!canReplaceJamPattern(jamGrants.current,id,d.sequence,!loop.isRunning()&&!loop.isRecording()&&!nativePlaying.current.has(id)))throw Error('Stop only this agent track before replacing pattern');
+      const h=trackHarmony(harmonyRef.current,id),pattern=makeJamPattern(c.length,c.notes,performanceNotes(h.camelot,h.scale,d.tone.octave,d.tone.range));
+      const before=historyBefore();loop.loadPattern(pattern,c.length);changeTrackData(id,{sequence:pattern,length:c.length},false);jamGrants.current.set(id,pattern);historyAfter(before,'MCP pattern · Track '+(id+1));
+      if(!saveDeck(deckRef.current,harmonyRef.current,timelineRef.current))setTrackError('MCP pattern in memory; save project.');
+      return {track:id+1,length:pattern.length,frames:pattern.frames.length};
+    }
+    if(c.op==='harmony'){
+      if(loop.isRecording())throw Error('Cannot change harmony while recording');
+      commitHarmony(setJamHarmony(harmonyRef.current,id,c.camelot,c.scale));return {track:id+1,harmony:trackHarmony(harmonyRef.current,id)};
+    }
+    if(c.op==='stop'){
+      if(loop.isRecording())throw Error('Human recording is running');
+      nativeStop(id);loop.stop();stopTrackNotes(id);applyTrackMix();return {track:id+1,mode:'idle'};
+    }
+    if(c.op==='play'){
+      // This opt-in is intentionally gated until live device/loopback evidence
+      // establishes acoustic alignment. Do not silently fall back to native playback.
+      if(c.externalCheckRequestId!==undefined)throw Error('External beat entry is advisory only: device alignment not proven. No track started; use native-grid play explicitly.');
+      if(loop.isRunning()||loop.isRecording()||!d.sequence||d.engine==='external')throw Error('Track cannot be started');
+      await ensureTrackVoice(id);if(isAU(d.engine))await voicesRef.current[id]?.surge.readyForPlay();
+      requireJamTrack(id);await nativeStart([id]);
+      if(!ownsJamTrack(jamGrants.current,id,deckRef.current[id].sequence)){nativeStop(id);throw Error('MCP assignment revoked during launch');}
+      if(!loopsRef.current.some(l=>l.isRunning()))sharedRef.current?.reset();
+      loop.startPlay(true);applyTrackMix();return {track:id+1,mode:'playing',scheduled:true};
+    }
+    throw Error('Unknown Jam MCP command');
+  };
+  useEffect(()=>{
+    if(!isTauri())return;
+    const unlisten=listen<{id:number;request:unknown}>('pulse-jam-request',e=>{
+      const {id,request}=e.payload;
+      void (async()=>{
+        try{if(!jamBridge.current)throw Error('PULSE bridge not ready');const result=await jamBridge.current(request);await invoke('jam_reply',{id,response:{ok:true,result}});}
+        catch(error){await invoke('jam_reply',{id,response:{ok:false,error:String(error)}}).catch(()=>{});}
+      })();
+    });
+    return()=>{void unlisten.then(fn=>fn());};
+  },[]);
   type LiveVoiceInfo={ok:boolean;serial:number;voice:number;pending:number;toneDefaults?:Partial<ToneValues>;queued?:number};
   const reconcileVoice=(id:number,result:LiveVoiceInfo)=>{
     const d=deckRef.current[id],v=voicesRef.current[id];if(!d||!v||d.engine!=='surge'||!result.ok||!Number.isInteger(result.voice)||!v.surge.name(result.voice))return;
@@ -2090,8 +2222,10 @@ function App() {
     markProject(result.name,snapshot);if(!saveDeck(deckRef.current,harmonyRef.current))setTrackError('Project file saved; unable to update resume cache.');saveDiagnosticMixer(deckRef.current,masterRef.current);return true;
   };
   const installProject=async(p:PulseProject,reuseGraph=false)=>{
+    jamGrants.current.clear();refreshJamGrants(n=>n+1);cancelRevokedCheck();
     if(nativeStarting.current||recordPreparing.current||nativePlaying.current.size||voicePending.current.size||loopsRef.current.some(l=>l.isRunning()||l.isRecording())||switchingEngineRef.current)throw Error('Stop playback before opening or creating a project.');
     if(!isReady||voicesRef.current.length!==12)throw Error('Audio host is not ready.');
+    if(autoListen.current?.active)await autoListen.current.stop();
     switchingEngineRef.current=true;setSurgeBusy(true);setSurgeError(null);
     try{
       voicesRef.current.forEach((_,i)=>stopTrackNotes(i));await Promise.all(voicesRef.current.flatMap(v=>[v.synth.ready(),v.surge.flush()]));
@@ -2160,7 +2294,8 @@ function App() {
     shiftInternalPreset(delta);
   };
 
-  const handleToggleView = useCallback(() => {
+  const handleToggleView = useCallback(async() => {
+    if(autoListen.current?.active)try{await autoListen.current.stop();}catch(error){setTrackError('AUTO microphone stop not confirmed: '+String(error));return;}
     toneOpenRef.current=false;setToneOpen(false);
     if (isTracking) {
       void stopTracking();
@@ -2196,13 +2331,13 @@ function App() {
       pendingVoice={voicePending.current.get(activeTrack)} presetNames={canUseSurge?surgeNames:internalPresetNames} presetIndex={canUseSurge?surgePreset:internalPresetIndex} externalMidi={Boolean(canUseExternalMidi)} engine={audioLayerMode} engineBusy={surgeBusy} engineError={surgeError} onSelectEngine={mode=>{void selectAudioEngine(mode);}} adsr={adsrDebug} arp={arpGrooveDebug} arpSettings={arpSettings} effectiveArpRate={effectiveArpRate} onArpSettings={changeArpSettings}
       masterOutput={masterOutput} masterMuted={masterMuted} onReadStereoMeter={()=>nativeMeter.current?.master??null} onMasterOutput={level => updateMasterOutput(level, masterMuted)} onMasterMute={() => updateMasterOutput(masterOutput, !masterMuted)}
       onStart={() => {stereoBusRef.current?.resume();setIsSimulating(false); void startTracking();}} onStop={() => {void stopTracking();}}
-      onSmartAudio={() => {void toggleSmartAudio();}} checkStatus={checkStatus} harmonyCheckResult={checkHarmony} bpmCheckResults={checkBpm} onCheck={isTauri()?startCheck:undefined} onAcceptCheckHarmony={acceptCheckHarmony} onAcceptCheckBpm={setManualTempo} onCancelCheck={()=>checkRef.current?.cancel()} onSwap={() => changeHands(!isLeftHandNotes)} onFrameSize={setFrameSize}
+      onSmartAudio={() => {void toggleSmartAudio();}} autoListen={isTauri()?autoSnapshot:undefined} onToggleAutoListen={isTauri()?toggleAutoListen:undefined} onTapDownbeat={isTauri()?()=>{void autoListen.current?.tapDownbeat();}:undefined} checkStatus={autoActive?{phase:'idle'}:checkStatus} checkSource={autoActive?undefined:checkSource} harmonyCheckResult={autoActive?autoSnapshot.latestHarmony:checkHarmony} bpmCheckResults={autoActive?autoSnapshot.latestBpm:checkBpm} onCheck={isTauri()?manualCheck:undefined} onAcceptCheckHarmony={acceptCheckHarmony} onAcceptCheckBpm={setManualTempo} onCancelCheck={()=>checkRef.current?.cancel()} onSwap={() => changeHands(!isLeftHandNotes)} onFrameSize={setFrameSize}
       octave={toneSettings.octave} onOctave={changeOctave} noteRange={toneSettings.range} onNoteRange={changeRange} toneOpen={toneOpen} onToneOpen={editTone} onTonePreview={previewTone} toneValues={liveTone}
       toneMapping={toneSettings.mapping[toneEngine]} onToneParameter={(k,v)=>editToneParameter(toneEngine,canUseSurge?surgePreset:internalPresetIndex,k,v)} onToneMapping={(axis,v)=>editMapping(toneEngine,axis,v)}
       onSelectKey={setManualKey} onSelectScale={setManualScale} onKeyMode={mode => {const before=historyBefore();keyModeRef.current=mode;setKeyMode(mode);historyAfter(before,'Key mode');}}
       onScaleMode={mode => {const before=historyBefore();scaleModeRef.current=mode;setScaleMode(mode);historyAfter(before,'Scale mode');}} onManualBpm={setManualTempo} onAutoTempo={setAutoTempo}
       countIn={countIn} countInBeat={countInBeat} onToggleCountIn={toggleCountIn} liveTakeover={liveTrack===activeTrack} loop={loopState} onLoopLength={v=>{if(loopRef.current?.isRecording())return;const length=clampLength(v);changeTrackData(activeTrackRef.current,{length});loopRef.current?.setLength(length);if(!saveDeck(deckRef.current))setTrackError('Unable to save sequence length');}} onLoopRecord={()=>{void startDeckRecord();}} onLoopPlay={()=>{void startDeckPlay();}} onLoopStop={stopDeck}
-      tracks={deck.map((d,i)=>({id:i,engine:d.engine,level:d.level,muted:d.muted,solo:d.solo,loop:loopSnapshots[i],note:trackNotes[i],octave:d.tone.octave,range:d.tone.range}))} activeTrack={activeTrack} onTrackSelect={i=>{void selectTrack(i);}} onTrackMix={changeTrackMix} trackError={trackError} onOpenMixer={isTauri()?openMixer:undefined} onOpenVoice={isTauri()?openVoice:undefined} mixerHover={mixerHover}
+      tracks={deck.map((d,i)=>({id:i,engine:d.engine,level:d.level,muted:d.muted,solo:d.solo,loop:loopSnapshots[i],note:trackNotes[i],octave:d.tone.octave,range:d.tone.range}))} activeTrack={activeTrack} onTrackSelect={i=>{void selectTrack(i);}} onTrackMix={changeTrackMix} trackError={trackError} onOpenMixer={isTauri()?openMixer:undefined} jamAssigned={ownsJamTrack(jamGrants.current,activeTrack,deck[activeTrack]?.sequence??null)} onToggleJamTrack={isTauri()?toggleJamTrack:undefined} onOpenVoice={isTauri()?openVoice:undefined} mixerHover={mixerHover}
       onShiftPreset={shiftVoice} onAdvanced={handleToggleView} />;
   }
 

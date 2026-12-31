@@ -3,8 +3,8 @@ import type {Harmony} from '../music/HarmonyScope';
 import { CAMELOT_TO_KEY, NOTE_NAMES } from '../music/theory';
 import { CAMELOT_ORDER, camelotPitchAngle, orderPitchesOnCamelot, harmonySnapshot, PITCH_COLORS, pointOnCircle, ringSector } from '../music/performanceGeometry';
 
-interface Props { camelot: string; scaleName: string; activePitch: number; onSelectKey: (key: string) => void; contours?:({id:number}&Harmony)[]; soloIds?:number[]; disabled?:boolean; }
-export function HarmonyWheel({camelot, scaleName, activePitch, onSelectKey, contours, soloIds=[], disabled=false}: Props) {
+interface Props { camelot: string; scaleName: string; activePitch: number; onSelectKey: (key: string) => void; contours?:({id:number}&Harmony)[]; soloIds?:number[]; disabled?:boolean; primaryTrack?:number; }
+export function HarmonyWheel({camelot, scaleName, activePitch, onSelectKey, contours, soloIds=[], disabled=false, primaryTrack}: Props) {
   const monitoringSolo=soloIds.length>0;const isSolo=(id:number)=>soloIds.includes(id);
   const harmony = harmonySnapshot(camelot, scaleName);
   const point = (n: number, r = 65) => pointOnCircle(150,150,r,camelotPitchAngle(n));
@@ -17,6 +17,9 @@ export function HarmonyWheel({camelot, scaleName, activePitch, onSelectKey, cont
     const entry=shapes.get(signature);
     if(entry)entry.tracks.push(lane);else shapes.set(signature,{tracks:[lane],pitches:notes});
   }
+  // Group/Solo contours remain monitoring overlays. If the actually selected
+  // lane is outside them, retain its primary shape as a quiet neutral outline.
+  const showPrimary=!contours||(primaryTrack!==undefined&&!contours.some(t=>t.id===primaryTrack&&(!monitoringSolo||isSolo(t.id))));
   return <svg className="a2-wheel" viewBox="0 0 300 300" role="group" aria-label="Camelot harmony wheel, 24 keys" data-testid="harmony-wheel" data-solo-monitor={monitoringSolo}>
     <circle cx="150" cy="150" r="146" fill="#111316" stroke="#5b5e64" />
     {CAMELOT_ORDER.map((num,i) => (['B','A'] as const).map(lane => {
@@ -35,7 +38,7 @@ export function HarmonyWheel({camelot, scaleName, activePitch, onSelectKey, cont
     }))}
     <circle cx="150" cy="150" r="73" fill="#17191d" stroke="#565b65" />
     <circle cx="150" cy="150" r="65" fill="none" stroke="#35383e" />
-    {!contours&&(harmony.pitchClasses.length > 2 ? <polygon data-testid="scale-polygon" data-pitches={harmony.pitchClasses.join(',')} data-vertex-pitches={vertexPitches.join(',')} points={points} fill={PITCH_COLORS[harmony.tonicPitch]} fillOpacity=".08" stroke="#e0e3e9" strokeWidth="1.7" /> : <polyline data-testid="scale-polygon" data-pitches={harmony.pitchClasses.join(',')} data-vertex-pitches={vertexPitches.join(',')} points={points} fill="none" stroke="#e0e3e9" strokeWidth="1.7" />)}
+    {showPrimary&&(harmony.pitchClasses.length > 2 ? <polygon data-testid="scale-polygon" data-pitches={harmony.pitchClasses.join(',')} data-vertex-pitches={vertexPitches.join(',')} points={points} fill={PITCH_COLORS[harmony.tonicPitch]} fillOpacity=".08" stroke="#e0e3e9" strokeOpacity={contours&&monitoringSolo?.35:1} strokeWidth="1.7" /> : <polyline data-testid="scale-polygon" data-pitches={harmony.pitchClasses.join(',')} data-vertex-pitches={vertexPitches.join(',')} points={points} fill="none" stroke="#e0e3e9" strokeOpacity={contours&&monitoringSolo?.35:1} strokeWidth="1.7" />)}
     {Array.from(shapes.entries()).sort((a,b)=>Number(a[1].tracks.some(t=>isSolo(t.id)))-Number(b[1].tracks.some(t=>isSolo(t.id)))).map(([signature,shape])=>{
       const coords=shape.pitches.map(n=>{const p=point(n);return `${p.x},${p.y}`;}).join(' ');
       const displayTracks=monitoringSolo&&shape.tracks.some(t=>isSolo(t.id))?shape.tracks.filter(t=>isSolo(t.id)):shape.tracks;
@@ -50,6 +53,6 @@ export function HarmonyWheel({camelot, scaleName, activePitch, onSelectKey, cont
       return <circle key={name} data-pitch={n} cx={p.x} cy={p.y} r={active ? 5.5 : inScale ? 3.7 : 1.6} fill={inScale || active ? PITCH_COLORS[n] : '#5c6068'} stroke={n===harmony.tonicPitch?'#fff':undefined} strokeWidth="1.5"><title>{name}{inScale?' · in scale':''}{active?' · played':''}</title></circle>;
     })}
     <text x="150" y="148" textAnchor="middle" className="a2-wheel-tonic">{harmony.tonic}</text>
-    <text x="150" y="161" textAnchor="middle" className="a2-wheel-root">{monitoringSolo?"SOLO":contours?.length?"REFERENCE":"TONIC"}</text>
+    <text x="150" y="161" textAnchor="middle" className="a2-wheel-root">{primaryTrack!==undefined?"TONIC":monitoringSolo?"SOLO":contours?.length?"REFERENCE":"TONIC"}</text>
   </svg>;
 }

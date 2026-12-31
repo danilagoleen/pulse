@@ -11,11 +11,30 @@ final class CheckInputBuffer {
     let lock=NSLock()
     var data=Data()
     var error:OSStatus=noErr
+    var timestampValid=true
+    var discontinuities=0
+    var firstHost:UInt64?; var lastHost:UInt64?
+    var firstSample:Double?; var lastSample:Double?
+    var lastOffset:Int=0; var previousFrames:Int=0
     init(_ limit:Int){self.limit=limit;data.reserveCapacity(limit)}
-    func receive(_ queue:AudioQueueRef,_ buffer:AudioQueueBufferRef){
+    func receive(_ queue:AudioQueueRef,_ buffer:AudioQueueBufferRef,_ stamp:AudioTimeStamp){
         lock.lock()
         let n=min(Int(buffer.pointee.mAudioDataByteSize),limit-data.count)
-        if n>0{data.append(buffer.pointee.mAudioData.assumingMemoryBound(to:UInt8.self),count:n)}
+        let offset=data.count/4
+        if n>0{
+            // AudioQueue inStartTime identifies the FIRST sample in this buffer.
+            // Host ticks are mach_absolute_time; do not replace missing flags with now().
+            let hasBoth=(stamp.mFlags.rawValue & 3)==3 && stamp.mSampleTime.isFinite && stamp.mHostTime>0
+            if !hasBoth||n%4 != 0{timestampValid=false}
+            if hasBoth{
+                if offset==0{firstHost=stamp.mHostTime;firstSample=stamp.mSampleTime}
+                if let previous=lastSample,let host=lastHost {
+                    if abs(stamp.mSampleTime-previous-Double(previousFrames))>0.5||stamp.mHostTime<=host{discontinuities+=1}
+                }
+                lastHost=stamp.mHostTime;lastSample=stamp.mSampleTime;lastOffset=offset;previousFrames=n/4
+            }
+            data.append(buffer.pointee.mAudioData.assumingMemoryBound(to:UInt8.self),count:n)
+        }
         let done=data.count>=limit
         lock.unlock()
         if !done{
@@ -24,16 +43,24 @@ final class CheckInputBuffer {
         }
     }
     func snapshot()->(Int,OSStatus){lock.lock();defer{lock.unlock()};return(data.count,error)}
+    func timing()->[String:Any]{
+        var timebase=mach_timebase_info_data_t();mach_timebase_info(&timebase)
+        var out:[String:Any]=["version":1,"sampleRate":48000,"frames":data.count/4,"valid":timestampValid&&discontinuities==0&&firstHost != nil&&lastHost != nil&&lastOffset>0,"discontinuities":discontinuities,"lastOffset":lastOffset,"hostTimeNumer":timebase.numer,"hostTimeDenom":timebase.denom]
+        if let a=firstHost,let b=lastHost,let x=firstSample,let y=lastSample{
+            out["firstHostTicks"]=String(a);out["lastHostTicks"]=String(b);out["firstSampleTime"]=x;out["lastSampleTime"]=y
+        }
+        return out
+    }
 }
-func checkInput(_ seconds:Double) throws -> Data {
+func checkInput(_ seconds:Double) throws -> (Data,[String:Any]) {
     guard seconds.isFinite,seconds>=8,seconds<=24 else{throw HostError.invalid("CHECK capture duration")}
     let sampleRate=48000.0
     var format=AudioStreamBasicDescription(mSampleRate:sampleRate,mFormatID:kAudioFormatLinearPCM,mFormatFlags:kAudioFormatFlagIsFloat|kAudioFormatFlagIsPacked,mBytesPerPacket:4,mFramesPerPacket:1,mBytesPerFrame:4,mChannelsPerFrame:1,mBitsPerChannel:32,mReserved:0)
     let input=CheckInputBuffer(Int(seconds*sampleRate)*4)
     var queue:AudioQueueRef?
-    let status=AudioQueueNewInput(&format,{ user,q,b,_,_,_ in
+    let status=AudioQueueNewInput(&format,{ user,q,b,stamp,_,_ in
         guard let user=user else{return}
-        Unmanaged<CheckInputBuffer>.fromOpaque(user).takeUnretainedValue().receive(q,b)
+        Unmanaged<CheckInputBuffer>.fromOpaque(user).takeUnretainedValue().receive(q,b,stamp.pointee)
     },Unmanaged.passUnretained(input).toOpaque(),nil,nil,0,&queue)
     guard status==noErr,let q=queue else{throw HostError.invalid("CHECK microphone queue: \(status)")}
     defer{AudioQueueStop(q,true);AudioQueueDispose(q,true)}
@@ -50,15 +77,109 @@ func checkInput(_ seconds:Double) throws -> Data {
     while Date()<end {
         let (count,error)=input.snapshot()
         guard error==noErr else{throw HostError.invalid("CHECK microphone: \(error)")}
-        if count>=input.limit {AudioQueueStop(q,true);input.lock.lock();defer{input.lock.unlock()};return input.data}
+        if count>=input.limit {AudioQueueStop(q,true);input.lock.lock();defer{input.lock.unlock()};return (input.data,input.timing())}
         Thread.sleep(forTimeInterval:0.02)
     }
     throw HostError.invalid("CHECK microphone timed out")
 }
-if CommandLine.arguments.count==3,CommandLine.arguments[1]=="--check-capture" {
+// AUTO Listen: one input-only AudioQueue for the entire explicitly enabled
+// session. The input callback never waits for stdout, and bounded pending
+// packets make backpressure visible through sequence/offset gaps.
+final class AutoListenInput {
+    let lock=NSLock()
+    let targetBytes=192000*4 // approximately four seconds; whole AQ buffers
+    var pending=Data()
+    var queue:[(Data,[String:Any])]=[]
+    var totalOffset:Int=0; var sequence:Int=0
+    var firstSample:Double?; var lastSample:Double?; var previousSample:Double?
+    var firstHost:UInt64?; var lastHost:UInt64?; var previousHost:UInt64?
+    var previousFrames=0; var lastOffset=0; var gaps=0
+    var sampleValid=true; var hostValid=true
+    var error:OSStatus=noErr
+    var timebase=mach_timebase_info_data_t()
+    init(){pending.reserveCapacity(targetBytes+4096*4);mach_timebase_info(&timebase)}
+    func receive(_ q:AudioQueueRef,_ buffer:AudioQueueBufferRef,_ stamp:AudioTimeStamp){
+        lock.lock()
+        let n=Int(buffer.pointee.mAudioDataByteSize),frames=n/4
+        if n>0{
+            let offset=pending.count/4
+            let sampleOK=(stamp.mFlags.rawValue&1)==1 && stamp.mSampleTime.isFinite && n%4==0
+            let hostOK=(stamp.mFlags.rawValue&2)==2 && stamp.mHostTime>0
+            sampleValid=sampleValid && sampleOK;hostValid=hostValid && hostOK
+            if sampleOK{
+                if offset==0{firstSample=stamp.mSampleTime}
+                if let previous=previousSample,abs(stamp.mSampleTime-previous-Double(previousFrames))>0.5{gaps+=1}
+                previousSample=stamp.mSampleTime;lastSample=stamp.mSampleTime
+            }else{previousSample=nil}
+            if hostOK{
+                if offset==0{firstHost=stamp.mHostTime}
+                if let previous=previousHost,stamp.mHostTime<=previous{gaps+=1}
+                previousHost=stamp.mHostTime;lastHost=stamp.mHostTime
+            }else{previousHost=nil}
+            lastOffset=offset;previousFrames=frames
+            pending.append(buffer.pointee.mAudioData.assumingMemoryBound(to:UInt8.self),count:n)
+            if pending.count>=targetBytes{
+                sequence+=1
+                var h:[String:Any]=["version":1,"sequence":sequence,"startOffset":totalOffset,"frames":pending.count/4,"sampleRate":48000,"sampleValid":sampleValid,"hostValid":hostValid,"discontinuities":gaps,"lastOffset":lastOffset,"hostTimeNumer":timebase.numer,"hostTimeDenom":timebase.denom]
+                if let x=firstSample,let y=lastSample{h["firstSampleTime"]=x;h["lastSampleTime"]=y}
+                if let x=firstHost,let y=lastHost{h["firstHostTicks"]=String(x);h["lastHostTicks"]=String(y)}
+                if queue.count>=3{queue.removeFirst()} // sequence gap detected by consumer
+                queue.append((pending,h));totalOffset+=pending.count/4
+                pending=Data();pending.reserveCapacity(targetBytes+4096*4)
+                firstSample=nil;lastSample=nil;firstHost=nil;lastHost=nil;lastOffset=0;gaps=0;sampleValid=true;hostValid=true
+            }
+        }
+        lock.unlock()
+        let result=AudioQueueEnqueueBuffer(q,buffer,0,nil)
+        if result != noErr{lock.lock();error=result;lock.unlock()}
+    }
+    func pop()->((Data,[String:Any])?,OSStatus){
+        lock.lock();defer{lock.unlock()}
+        return (queue.isEmpty ? nil : queue.removeFirst(),error)
+    }
+}
+func autoListenInput() throws {
+    var format=AudioStreamBasicDescription(mSampleRate:48000,mFormatID:kAudioFormatLinearPCM,mFormatFlags:kAudioFormatFlagIsFloat|kAudioFormatFlagIsPacked,mBytesPerPacket:4,mFramesPerPacket:1,mBytesPerFrame:4,mChannelsPerFrame:1,mBitsPerChannel:32,mReserved:0)
+    let input=AutoListenInput();var queue:AudioQueueRef?
+    let status=AudioQueueNewInput(&format,{ user,q,b,stamp,_,_ in
+        guard let user=user else{return}
+        Unmanaged<AutoListenInput>.fromOpaque(user).takeUnretainedValue().receive(q,b,stamp.pointee)
+    },Unmanaged.passUnretained(input).toOpaque(),nil,nil,0,&queue)
+    guard status==noErr,let q=queue else{throw HostError.invalid("AUTO microphone queue: \(status)")}
+    defer{AudioQueueStop(q,true);AudioQueueDispose(q,true)}
+    for _ in 0..<4{
+        var b:AudioQueueBufferRef?
+        let status=AudioQueueAllocateBuffer(q,4096*4,&b)
+        guard status==noErr,let b=b else{throw HostError.invalid("AUTO microphone buffer")}
+        guard AudioQueueEnqueueBuffer(q,b,0,nil)==noErr else{throw HostError.invalid("AUTO microphone enqueue")}
+    }
+    guard AudioQueueStart(q,nil)==noErr else{throw HostError.invalid("AUTO microphone start")}
+    let owner=getppid()
+    while getppid()==owner{
+        let (packet,error)=input.pop()
+        guard error==noErr else{throw HostError.invalid("AUTO microphone: \(error)")}
+        if let (data,meta)=packet{
+            let h=try JSONSerialization.data(withJSONObject:meta)
+            guard h.count<4096 else{throw HostError.invalid("AUTO capture header")}
+            FileHandle.standardOutput.write(h);FileHandle.standardOutput.write(Data([10]));FileHandle.standardOutput.write(data)
+        }else{Thread.sleep(forTimeInterval:0.01)}
+    }
+}
+if CommandLine.arguments.count==2,CommandLine.arguments[1]=="--auto-listen"{
+    do{try autoListenInput();exit(0)}catch{
+        FileHandle.standardError.write(Data(("AUTO capture failed: \(error)\n").utf8));exit(1)
+    }
+}
+let outputClockEpoch=UUID().uuidString
+if CommandLine.arguments.count==3,["--check-capture","--check-capture-timed"].contains(CommandLine.arguments[1]) {
     do{
         guard let seconds=Double(CommandLine.arguments[2]) else{throw HostError.invalid("CHECK capture duration")}
-        let data=try checkInput(seconds)
+        let (data,timing)=try checkInput(seconds)
+        if CommandLine.arguments[1]=="--check-capture-timed" {
+            let header=try JSONSerialization.data(withJSONObject:timing)
+            guard header.count<4096 else{throw HostError.invalid("CHECK capture header")}
+            FileHandle.standardOutput.write(header);FileHandle.standardOutput.write(Data([10]))
+        }
         FileHandle.standardOutput.write(data)
         exit(0)
     }catch{
@@ -680,7 +801,9 @@ do {
        }
        if op=="transport_clock"{
          guard let t=sum.lastRenderTime,t.isSampleTimeValid,t.sampleTime>=0 else{throw HostError.invalid("native clock unavailable")}
-         emit(["ok":true,"frame":t.sampleTime,"rate":48000]);return
+         var pair:[String:Any]=["ok":true,"frame":t.sampleTime,"rate":t.sampleRate,"clockEpoch":outputClockEpoch,"hostTimeValid":t.isHostTimeValid]
+         if t.isHostTimeValid{pair["hostTicks"]=String(t.hostTime)}
+         emit(pair);return
        }
        if op=="transport_stats"{
          var tracks=[[String:Any]]();for i in 0..<12{var v=[UInt64](repeating:0,count:5);sc_stats(Int32(i),&v);tracks.append(["count":v[0],"first":v[1],"last":v[2],"epoch":v[3],"dropped":v[4],"midiErrors":sc_midi_errors(Int32(i))])}

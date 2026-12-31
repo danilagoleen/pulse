@@ -307,17 +307,260 @@ def tempo(y,sr):
         if len(candidates)==3:break
     if candidates:return tempo_family(candidates[0],candidates[1:])
     return candidates
+def rhythm_flux(y):
+    # Centered 2048 Hann window. Flux timestamps correspond to adjacent-window midpoint.
+    win=2048;z=np.pad(y,(win//2,win//2))
+    X=np.lib.stride_tricks.sliding_window_view(z,win)[::H]
+    m=np.abs(np.fft.rfft(X*np.hanning(win),axis=1))
+    f=np.fft.rfftfreq(win,1/SR)
+    # Relative gain from each band, separately; avoid quiet high-frequency bins dominating.
+    F=[]
+    for lo,hi in [(30,180),(180,1800),(1800,11000)]:
+        B=m[:,(f>=lo)&(f<hi)];level=np.percentile(B,75,axis=0)
+        z=np.log1p(B/(np.maximum(level,np.percentile(level,70)*.08)+.0001))
+        a=np.maximum(0,np.diff(z,axis=0)).mean(axis=1)
+        F.append(a/max(np.percentile(a,95),1e-7))
+    return np.asarray([F[0],np.mean(F,axis=0)])
+def rhythm_peaks(env):
+    # Do not assume every onset is a beat; peak picking only supplies evidence.
+    inds=np.flatnonzero((env[1:-1]>=env[:-2])&(env[1:-1]>env[2:]))+1
+    threshold=max(.20,np.percentile(env,65))
+    inds=inds[env[inds]>threshold]
+    out=[]
+    for i in inds[np.argsort(env[inds])[::-1]]:
+        if all(abs(i-j)>=8 for j in out):out.append(int(i))
+    return np.array(sorted(out),dtype=int)
+def rhythm_proposals(env,span_ms):
+    ix=rhythm_peaks(env)
+    if len(ix)<5:return []
+    ts=(ix+.5)*5.;ww=env[ix]
+    z=env-env.mean();ac=np.correlate(z,z,mode='full')[len(z)-1:]/max(1e-10,(z*z).sum())
+    lags=np.arange(50,min(267,len(ac)-1));lags=lags[(ac[lags]>=ac[lags-1])&(ac[lags]>ac[lags+1])&(ac[lags]>.10)]
+    lags=sorted(lags,key=lambda k:ac[k],reverse=True)[:8]
+    out=[]
+    for lag in lags:
+        ps=np.linspace(lag*5-7.5,lag*5+7.5,31)
+        # For each candidate period, fit phase to actual onset timestamps, NOT window end/return.
+        v=np.exp(2j*np.pi*ts[None,:]/ps[:,None])@ww/ww.sum()
+        i=int(np.argmax(np.abs(v)));p=float(ps[i]);phase=float(np.angle(v[i])*p/(2*np.pi))%p
+        r=np.abs((ts-phase+p/2)%p-p/2)
+        hit_weight=float(np.sum(ww[r<=35])/ww.sum())
+        beats=np.arange(phase,span_ms,p)
+        hit_grid=float(np.mean([np.min(abs(ts-b))<=40 for b in beats])) if len(beats) else 0.
+        halves=[]
+        for a,b in [(0,span_ms/2),(span_ms/2,span_ms)]:
+            good=(ts>=a)&(ts<b)
+            x=(np.exp(2j*np.pi*ts[good]/p)@ww[good]/ww[good].sum()) if np.any(good) else 0
+            halves.append(x)
+        split_error=abs(float(np.angle(halves[1]*np.conj(halves[0]))))*p/(2*np.pi) if min(abs(x) for x in halves)>.15 else None
+        # Offset scores are diagnostic, not calibrated probabilities. No global phase-lock claim.
+        qual=float(min(abs(v[i]),hit_weight,hit_grid,min(abs(x) for x in halves)))
+        bars=[]
+        # Candidate accent pattern, not downbeat labels: infer every N beats only
+        # from repeated relative accent power, report competing offset margins.
+        strengths=np.array([np.max(env[max(0,round(b/5)-6):min(len(env),round(b/5)+7)]) if 0<=round(b/5)<len(env) else 0 for b in beats])
+        for meter in (2,3,4,6,8,12):
+            groups=[strengths[j::meter] for j in range(meter)]
+            if min(map(len,groups))<3:continue
+            means=[float(np.median(g)) for g in groups];order=np.argsort(means)[::-1];top=int(order[0])
+            margin=float((means[top]-means[order[1]])/max(means[top],1e-9))
+            n=min(map(len,groups));per=np.stack([g[:n] for g in groups],axis=1)
+            consistency=float(np.mean(np.argmax(per,axis=1)==top))
+            bars.append({'beats_per_group':meter,'offset':top,'median_margin':round(margin,3),'repeated_accent_fraction':round(consistency,3)})
+        out.append(dict(period_ms=p,bpm=60000/p,phase_ms=phase,autocorr=float(ac[lag]),concentration=float(abs(v[i])),onset_weight_within35=hit_weight,grid_hits_within40=hit_grid,split_phase_delta_ms=split_error,diagnostic_score=qual,observed_beats=len(beats),last_grid_ms=float(beats[-1]) if len(beats) else None,accent_proposals=bars))
+    return sorted(out,key=lambda x:x['autocorr'],reverse=True)
+
+def rhythm_offsets(phase_ms,period_ms,span_ms,sr):
+    start=int(math.ceil((0-phase_ms)/period_ms))
+    stop=int(math.ceil((span_ms-phase_ms)/period_ms))
+    return [int(round((phase_ms+i*period_ms)*sr/1000)) for i in range(start,stop) if 0<=phase_ms+i*period_ms<span_ms]
+
+def last_supported_offset(times_ms,offsets,sr):
+    # Expiration uses an observed attack near the hypothesized tactus, never
+    # the final extrapolated grid position or the IPC result completion.
+    candidates=[int(round(t*sr/1000)) for t in times_ms]
+    return max((sample for sample in candidates if min((abs(sample-b) for b in offsets),default=999999)<=sr*.040),default=None)
+
+def rhythm_evidence(y,sr):
+    # A rhythm result contains capture-relative sample offsets only. Do not infer
+    # a live host-clock phase or a meter from BPM; these are uncalibrated proposals.
+    span_ms=len(y)*1000/sr
+    unknown=dict(state="unknown",sampleRate=sr,source="pcm",pulseCandidates=[],tactus=None,beatOffsets=[],accentOffsets=[],meterHypothesis=None,downbeatOffsets=[],lastSupportedOffset=None,schedulingAllowed=False,reason="insufficient stable rhythm evidence")
+    if not len(y) or np.sqrt(np.mean(y*y))<.002:return unknown
+    z=y if sr==48000 else np.interp(np.arange(round(len(y)*48000/sr))*sr/48000,np.arange(len(y)),y)
+    clean=infer(z)
+    pulse=clean.get("interval_ms")
+    down=clean.get("downbeats_ms",[])
+    if pulse and clean.get("grid_fit_p95_ms",999)<25 and clean.get("meter_hypothesis") and len(down)>=3:
+        meter=clean["meter_hypothesis"]
+        tactus_period=pulse*(3 if meter==[6,8] else 1)
+        tactus_phase=down[0]
+        beats=rhythm_offsets(tactus_phase,tactus_period,span_ms,sr)
+        pulses=rhythm_offsets(clean["phase_anchor_ms"],pulse,span_ms,sr)
+        downbeats=[int(round(d*sr/1000)) for d in down if 0<=d<span_ms]
+        return dict(unknown,state="advisory",source="sparse-accent-grid",
+            pulseCandidates=[dict(bpm=clean["pulse_bpm"],periodMs=pulse,phaseOffsetMs=clean["phase_anchor_ms"],role="subdivision" if meter==[6,8] else "tactus",gridFitP95Ms=clean["grid_fit_p95_ms"])],
+            tactus=dict(bpm=60000/tactus_period,periodMs=tactus_period,phaseOffsetMs=tactus_phase,gate="sparse-accent-supported"),
+            beatOffsets=beats,lastSupportedOffset=last_supported_offset([x["time_ms"] for x in clean["onsets"]],beats,sr),accentOffsets=[dict(sample=i,kind="strong" if min((abs(i-b) for b in downbeats),default=999999)<sr*.025 or (meter==[6,8] and min((abs(i-b) for b in beats),default=999999)<sr*.025) else "weak") for i in pulses],
+            meterHypothesis=dict(numerator=meter[0],denominator=meter[1],evidence="repeating sparse accent grouping; notation hypothesis"),downbeatOffsets=downbeats,reason="sparse PCM grid hypothesis; clock/device alignment unverified")
+    # Dense mixtures may support a subdivision but not its beat polarity or bar.
+    # The two-band scores and thresholds are provisional engineering metrics,
+    # not normalized probabilities or proof of musical downbeat.
+    envelopes=rhythm_flux(z)
+    broad=rhythm_proposals(envelopes[1],span_ms)
+    candidates=[];admitted=[]
+    for c in broad[:8]:
+        parity=next((v for v in c["accent_proposals"] if v["beats_per_group"]==2),None)
+        pulse_candidate=dict(bpm=c["bpm"],periodMs=c["period_ms"],phaseOffsetMs=c["phase_ms"],role="unresolved-pulse",autocorr=c["autocorr"],concentration=c["concentration"],gridHitsWithin40=c["grid_hits_within40"],splitPhaseDeltaMs=c["split_phase_delta_ms"],alternateAccent=parity)
+        if parity and c["autocorr"]>=.30 and c["concentration"]>=.30 and c["grid_hits_within40"]>=.75 and c["split_phase_delta_ms"] is not None and c["split_phase_delta_ms"]<=20 and parity["median_margin"]>=.16 and parity["repeated_accent_fraction"]>=.75:
+            # A half-tempo autocorrelation peak should also exist. It cannot
+            # choose the stronger of the two parities without accent evidence.
+            if any(abs(other["bpm"]-c["bpm"]/2)<=max(1.5,c["bpm"]*.008) for other in broad):
+                pulse_candidate["role"]="subdivision-hypothesis"
+                admitted.append((c,parity))
+        candidates.append(pulse_candidate)
+    if len(admitted)!=1:
+        return dict(unknown,state="advisory" if candidates else "unknown",source="dense-flux",pulseCandidates=candidates,reason="pulse periodicity only; tactus polarity or meter unresolved")
+    c,parity=admitted[0]
+    period=2*c["period_ms"];phase=c["phase_ms"]+parity["offset"]*c["period_ms"]
+    beats=rhythm_offsets(phase,period,span_ms,sr)
+    subdivisions=rhythm_offsets(c["phase_ms"],c["period_ms"],span_ms,sr)
+    return dict(unknown,state="advisory",source="dense-flux",pulseCandidates=candidates,
+        tactus=dict(bpm=60000/period,periodMs=period,phaseOffsetMs=phase,gate="provisional-alternate-accent"),
+        beatOffsets=beats,lastSupportedOffset=last_supported_offset((rhythm_peaks(envelopes[1])+.5)*5.,beats,sr),accentOffsets=[dict(sample=i,kind="strong-hypothesis" if min((abs(i-b) for b in beats),default=999999)<sr*.025 else "weak-hypothesis") for i in subdivisions],
+        reason="tactus candidate from repeated acoustic accent parity; bar downbeat unknown, clock/device alignment unverified")
+
+# Frozen offline v3 evidence: structurally recurring bass/chroma plus percussion,
+# weak tonal proxy. Never promoted to a live meter or scheduling permission.
+def auto_cosine(a,b):
+    return np.sum(a*b,axis=-1)/np.maximum(1e-9,np.linalg.norm(a,axis=-1)*np.linalg.norm(b,axis=-1))
+def auto_rescale(v):
+    v=np.asarray(v,float)
+    a,b=np.percentile(v,[10,90])
+    return np.clip((v-a)/max(b-a,1e-8),0,1.5) if b-a>1e-7 else np.zeros_like(v)
+def auto_spectral(y):
+    # Centered features; broad/low percussive and separate bass/chroma:
+    # decimate to 12k with 4-point mean, 170ms Hann / 10ms hop.
+    z=y[:len(y)//4*4].reshape(-1,4).mean(1);sr=SR//4;N=2048;H=120
+    x=np.lib.stride_tricks.sliding_window_view(np.pad(z,(N//2,N//2)),N)[::H]
+    mag=np.abs(np.fft.rfft(x*np.hanning(N),axis=1))
+    f=np.fft.rfftfreq(N,1/sr)
+    chroma=[];bass=[]
+    for pc in range(12):
+        midi=np.zeros_like(f);valid=f>1;midi[valid]=69+12*np.log2(f[valid]/440)
+        distance=np.abs((midi-pc+6)%12-6)
+        a=np.exp(-.5*(distance/.45)**2)
+        bass.append((mag[:,(f>=40)&(f<180)]@a[(f>=40)&(f<180)]))
+        chroma.append((mag[:,(f>=85)&(f<2000)]@a[(f>=85)&(f<2000)]))
+    bass=np.array(bass).T;chroma=np.array(chroma).T
+    # Normalize for structural similarity (loudness kept separately).
+    norm=lambda a:a/np.maximum(1e-8,np.linalg.norm(a,axis=1,keepdims=True))
+    low=np.sum(mag[:,(f>=40)&(f<180)],axis=1)
+    broad=rhythm_flux(y) # 5ms timed onset evidence
+    return norm(bass),norm(chroma),low,broad
+
+def auto_beat_features(y,beat_ms,period):
+    bass,chroma,level,flux=auto_spectral(y)
+    times=np.arange(len(bass))*10.;ft=(np.arange(flux.shape[1])+.5)*5
+    tonic=int(np.argmax(chroma.mean(0))) # weak pitch-class proxy, not a true key label
+    feat=[];structure=[]
+    for t in beat_ms:
+        p=(ft>=t-45)&(ft<=t+45)
+        perc=float(.7*flux[0,p].max()+.3*flux[1,p].max()) if np.any(p) else 0
+        # Adjacent sustained tone summaries reject transients in harmonic features.
+        pre=(times>=t-period*.38)&(times<=t-period*.14)
+        post=(times>=t+max(100,period*.25))&(times<=t+period*.46)
+        if not pre.any() or not post.any():feat.append([0,0,0,0]);structure.append(np.zeros(24));continue
+        a,b=bass[pre].mean(0),bass[post].mean(0)
+        c,d=chroma[pre].mean(0),chroma[post].mean(0)
+        # Repeating bass profile/change (includes energy articulation, not inferred tonic).
+        bass_change=1-float(auto_cosine(a,b))
+        power=float(max(0,np.log1p(level[post].mean())-np.log1p(level[pre].mean())))
+        bass_boundary=.8*bass_change+.2*power
+        sustained_bass=float(np.log1p(level[post].mean()))
+        # Tonic support weak and tonal change primary; never fixes beat one alone.
+        tonal=.85*(1-float(auto_cosine(c,d)))+.15*d[tonic]
+        feat.append([perc,bass_boundary,sustained_bass,tonal]);structure.append(np.r_[b,d])
+    f=np.stack([auto_rescale(np.array(feat)[:,i]) for i in range(4)],axis=1)
+    # Sustained low articulation measured after transient tail; do not treat the
+    # largest note change as a phrase boundary. Structure still gates meter.
+    combined=np.column_stack((f[:,0],.35*f[:,1]+.65*f[:,2],f[:,3]))
+    return combined,np.array(structure),tonic
+
+def auto_metric(profile,m,offset):
+    slots=[profile[j::m] for j in range(m)]
+    n=min(map(len,slots))
+    if n<3:return {'contrast':0.,'votes':0.,'support':False}
+    a=np.stack([v[:n] for v in slots],axis=1)
+    med=np.median(a,axis=0)
+    # Repeated winner must be strict relative to competing positions.
+    other=np.delete(med,offset);contrast=float(med[offset]-np.max(other))
+    wins=float(np.mean(a[:,offset]>np.max(np.delete(a,offset,axis=1),axis=1)+.03))
+    return {'contrast':round(contrast,4),'votes':round(wins,4),'support':bool(contrast>=.12 and wins>=.66)}
+
+def auto_period_evidence(structure,m):
+    if len(structure)<3*m:return 0.
+    # Lag similarity relative to nearby lags and shorter divisors. Repetition
+    # identifies length, NOT phase: shift-invariant without boundary features.
+    sim=lambda d:float(np.median(auto_cosine(structure[d:],structure[:-d]))) if 0<d<len(structure) else 0.
+    return round(sim(m)-max(sim(m-1),sim(m+1),max((sim(x) for x in range(1,m) if m%x==0),default=0.)),4)
+def auto_structure(y,r):
+    result={'state':'unknown','meter':None,'downbeatOffsets':[],'candidates':[],'advisoryOnly':True}
+    if not r['tactus'] or len(r['beatOffsets'])<12:return result
+    p=r['tactus']['periodMs'];beat=np.asarray(r['beatOffsets'])*1000/SR
+    # Exclude first/last incomplete beat-aligned feature windows.
+    last=r.get('lastSupportedOffset')
+    supported_end=last*1000/SR+40 if last is not None else 0.
+    beat=beat[(beat>=p*.5)&(beat<=min(len(y)*1000/SR-p*.5,supported_end))]
+    if len(beat)<12:return result
+    features,struct,tonic=auto_beat_features(y,beat,p)
+    result['tonic_proxy']=tonic;result['n_beats']=len(beat)
+    candidates=[]
+    for m in (2,3,4,6):
+        if len(beat)<m*3:continue
+        repeat=auto_period_evidence(struct,m)
+        for offset in range(m):
+            P,B,T=[auto_metric(features[:,i],m,offset) for i in range(3)]
+            # Structure repeat confirms meter length only. Correlated bass/chroma
+            # signals aren't counted as two independent votes. Tonal evidence
+            # is explicitly weak and cannot rescue percussion/bass disagreement.
+            scores=[c['contrast']*c['votes'] for c in (P,B,T)]
+            combined=.45*scores[0]+.45*scores[1]+.10*scores[2]+.15*max(0,repeat)
+            candidates.append(dict(meter=m,offset=offset,phase_ms=float(beat[offset]),repeat=repeat,percussion=P,bass=B,tonal=T,combined=round(combined,4),component_scores=scores,
+                   evidence_gate=bool(P['support'] and B['support'] and repeat>=.035)))
+    candidates.sort(key=lambda c:c['combined'],reverse=True)
+    result['candidates']=candidates[:12]
+    eligible_lengths=[c for c in candidates if c['repeat']>=.035]
+    admitted=[c for c in eligible_lengths if c['evidence_gate']]
+    if not admitted:return result
+    top=admitted[0]; rival=next((c for c in eligible_lengths if (c['meter'],c['offset'])!=(top['meter'],top['offset'])),None)
+    margin=top['combined']-(rival['combined'] if rival else 0)
+    result['combined_margin']=round(margin,4)
+    # No lower-ranked forced choice and no nearly-equal auto_metric alternatives.
+    if top is eligible_lengths[0] and margin>=.035:
+        result.update(state='advisory-combined',meter=top['meter'],downbeatOffsets=[int(round(x*SR/1000)) for x in beat[top['offset']::top['meter']]])
+    return result
+
+
+def rhythm_for_check(y,sr,auto):
+    r=rhythm_evidence(y,sr)
+    if auto and sr==SR:
+        # Keep v3 group hypothesis separate; ordinary rhythm meter/downbeat
+        # and schedulingAllowed stay unchanged, especially on dense material.
+        r["structuralAdvisory"]=auto_structure(y,r)
+    return r
+
 def main():
-    mode=sys.argv[1]; sr=int(sys.argv[2])
+    mode=sys.argv[1]; sr=int(sys.argv[2]); auto=len(sys.argv)>3 and sys.argv[3]=="auto"
     if mode not in ("harmony","bpm") or not 8000<=sr<=96000:raise ValueError("Unsupported CHECK mode/sample rate")
     raw=sys.stdin.buffer.read(sr*24*4+1)
     if len(raw)%4 or not sr*4*2<=len(raw)<=sr*24*4:raise ValueError("Invalid PCM size")
     y=np.frombuffer(raw,dtype="<f4").copy()
     if not np.isfinite(y).all():raise ValueError("Invalid PCM samples")
     if mode=="bpm":
-        bpm=tempo(y,sr); print(json.dumps(dict(state="advisory" if bpm else "unknown",kind=mode,bpm=bpm,candidates=[],agreement=False)));return
+        bpm=tempo(y,sr); print(json.dumps(dict(state="advisory" if bpm else "unknown",kind=mode,bpm=bpm,candidates=[],agreement=False,rhythm=rhythm_for_check(y,sr,auto)),allow_nan=False));return
     if np.sqrt(np.mean(y*y))<.002:
-        print(json.dumps(dict(state="unknown",kind=mode,bpm=tempo(y,sr),candidates=[],agreement=False)));return
+        print(json.dumps(dict(state="unknown",kind=mode,bpm=tempo(y,sr),candidates=[],agreement=False,rhythm=rhythm_for_check(y,sr,auto))));return
     import torch
     torch.set_num_threads(2)
     from dettato.transcriber import Transcriber
@@ -328,7 +571,7 @@ def main():
     rep,_,_=repair(model,A.Audio(y,sr).at(16000))
     dur=len(y)/sr
     ev=[dict(note=int(n),start_ms=max(0,float(a))*1000,end_ms=min(dur,float(b))*1000) for a,b,n in zip(rep["onset"],rep["offset"],rep["pitch"]) if 0<=a<dur and b>a]
-    out=result(ev);out.update(kind=mode,bpm=tempo(y,sr))
+    out=result(ev);out.update(kind=mode,bpm=tempo(y,sr),rhythm=rhythm_for_check(y,sr,auto))
     print(json.dumps(out,allow_nan=False))
 if __name__=="__main__":
     main()
