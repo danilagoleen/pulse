@@ -22,7 +22,7 @@ vi.mock('../audio/ExternalMidiLayer',()=>({ExternalMidiLayer:class{
 vi.mock('../audio/KeyDetector',()=>({KeyDetector:class{setSensitivity(){} stop(){}}}));
 vi.mock('../audio/SmartAudioEngine',()=>({SmartAudioEngine:class{setSensitivity(){} stop(){}}}));
 vi.mock('../music/personalizationSettings',()=>({readPersonalizationEnabled:()=>false,setPersonalizationEnabledStorage:vi.fn()}));
-vi.mock('@tauri-apps/api/core',()=>({isTauri:()=>notes.native,invoke:vi.fn(async(op:string,args?:any)=>op.startsWith('project_')?(notes.projectReplies.get(op)??null):op==='pulse_transport_action'&&args?.command?.op==='configure_engines'&&notes.failLayout?Promise.reject('candidate failed'):op==='pulse_transport_action'&&args?.command?.op==='configure_engines'?{ok:true,ready:true,presets:['Silk Lead','Ladder Bass','Slow Bloom','Glass Pluck','FM Glimmer'],pluginCatalogs:{dexed:{presets:Array.from({length:32},(_,i)=>'Dexed '+i)}},layout:args.command.layout.map((l:any)=>l.engine),lanePresets:args.command.layout.map((l:any)=>l.preset),liveVoiceTracks:notes.liveVoice?args.command.layout.flatMap((l:any,i:number)=>l.engine==='surge'?[i]:[]):[]}:op==='pulse_transport_action'&&String(args?.command?.op).startsWith('voice_')?notes.voiceResult:op==='pulse_transport_action'&&args?.command?.op==='transport_batch_start'?{ok:true,frame:notes.clockFrame+2048+(args.command.countIn?96000:0),armedFrame:notes.clockFrame,countInFrames:args.command.countIn?96000:0,rate:48000,tracks:args.command.plans.map((p:any)=>p.track)}:op==='pulse_native_meters'?{clockFrame:notes.clockFrame,transport:notes.phase,tracks:[],master:null}:({ok:true,frame:notes.clockFrame,spectral_events_count:0,plugins:[]}))}));
+vi.mock('@tauri-apps/api/core',()=>({isTauri:()=>notes.native,invoke:vi.fn(async(op:string,args?:any)=>op.startsWith('project_')?(notes.projectReplies.get(op)??null):op==='pulse_transport_action'&&args?.command?.op==='configure_engines'&&notes.failLayout?Promise.reject('candidate failed'):op==='pulse_transport_action'&&args?.command?.op==='configure_engines'?{ok:true,ready:true,masterLoudAvailable:true,presets:['Silk Lead','Ladder Bass','Slow Bloom','Glass Pluck','FM Glimmer'],pluginCatalogs:{dexed:{presets:Array.from({length:32},(_,i)=>'Dexed '+i)}},layout:args.command.layout.map((l:any)=>l.engine),lanePresets:args.command.layout.map((l:any)=>l.preset),liveVoiceTracks:notes.liveVoice?args.command.layout.flatMap((l:any,i:number)=>l.engine==='surge'?[i]:[]):[]}:op==='pulse_transport_action'&&args?.command?.op==='master_loud'?{ok:true,enabled:args.command.enabled}:op==='pulse_transport_action'&&String(args?.command?.op).startsWith('voice_')?notes.voiceResult:op==='pulse_transport_action'&&args?.command?.op==='transport_batch_start'?{ok:true,frame:notes.clockFrame+2048+(args.command.countIn?96000:0),armedFrame:notes.clockFrame,countInFrames:args.command.countIn?96000:0,rate:48000,tracks:args.command.plans.map((p:any)=>p.track)}:op==='pulse_native_meters'?{clockFrame:notes.clockFrame,transport:notes.phase,tracks:[],master:null}:({ok:true,frame:notes.clockFrame,spectral_events_count:0,plugins:[]}))}));
 vi.mock('@tauri-apps/api/event',()=>({listen:vi.fn(async(name:string,handler:(e:any)=>void)=>{notes.eventHandlers.set(name,handler);return ()=>{notes.eventHandlers.delete(name)}}),emitTo:vi.fn(async()=>{})}));
 vi.mock('../views/DevPanelView',()=>({DevPanelView:({onToggleView}:{onToggleView:()=>void})=><button onClick={onToggleView}>Back to A2</button>}));
 afterEach(()=>{cleanup();localStorage.clear();vi.useRealTimers();vi.clearAllMocks();notes.instances=0;notes.native=false;notes.failLayout=false;notes.liveVoice=false;notes.voiceResult=null;notes.projectReplies.clear();notes.clockFrame=0;notes.phase=null;notes.gesture=null;notes.eventHandlers.clear();});
@@ -162,7 +162,7 @@ it('twelve tracks run concurrently and their independent stored lengths and mix 
  expect(new Set(notes.lane.mock.calls.map(c=>c[0])).size).toBe(12);
  for(let i=0;i<12;i++)expect(notes.mix.mock.calls).toContainEqual([i,.25/12,false]);
  await act(async()=>{fireEvent.change(screen.getByLabelText('Active track'),{target:{value:'11'}});});
- expect((screen.getByLabelText('Sequence length') as HTMLInputElement).value).toBe('24');
+ expect((screen.getByLabelText('Sequence length') as HTMLSelectElement).value).toBe('24');
  fireEvent.click(screen.getByRole('button',{name:'Solo selected track'}));expect(notes.mix.mock.calls.some(c=>c[0]===0&&c[2]===true)).toBe(true);
  expect(screen.getByRole('button',{name:'Solo selected track'}).getAttribute('aria-pressed')).toBe('true');
  const soloWarning=screen.getByLabelText('Solo: 1 selected tracks · Track 12');
@@ -187,7 +187,7 @@ it('starts stored lanes with REC from Stop without changing mute or solo, and pe
  await act(async()=>{render(<App/>);});
  fireEvent.change(screen.getByLabelText('Sequence length'),{target:{value:'32'}});
  await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Play gesture loop'}));});
- expect((screen.getByLabelText('Sequence length') as HTMLInputElement).value).toBe('32');
+ expect((screen.getByLabelText('Sequence length') as HTMLSelectElement).value).toBe('32');
  act(()=>fireEvent.click(screen.getByRole('button',{name:'Stop gesture loop'})));
  await act(async()=>{fireEvent.change(screen.getByLabelText('Active track'),{target:{value:'1'}});fireEvent.click(screen.getByRole('button',{name:'Start camera'}));});
  await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Record gesture loop'}));});act(()=>{notes.gesture?.({leftHand:{x:.4,y:.85,z:0,isPinching:true},rightHand:null});vi.advanceTimersByTime(300);});
@@ -307,6 +307,42 @@ it('empty native recording lane starts on the running ensemble phase and saves w
   expect(initialDeck()[0].sequence).toEqual(source);expect(initialDeck()[1].sequence?.frames.some(f=>f.notes?.x===.7)).toBe(true);
   expect(commands().filter(c=>c.op==='transport_stop')).toHaveLength(0);
  }finally{video.mockRestore();if(prior)Object.defineProperty(navigator,'mediaDevices',prior);else delete (navigator as any).mediaDevices;}
+});
+
+it('native PLAY keeps Length editable and adopts only selected lane at its old cycle boundary, preserving other lanes and source gestures',async()=>{
+ vi.useFakeTimers();notes.native=true;
+ const {invoke}=await import('@tauri-apps/api/core');
+ const {initialDeck}=await import('../music/TrackDeck');
+ const {DEFAULT_TONE_SETTINGS}=await import('../audio/ToneControls');
+ const {DEFAULT_ARP}=await import('../audio/ArpControls');
+ const seq={version:1,length:16,frames:[{t:0,notes:{x:.25,y:.5,isPinching:true},fx:null},{t:12,notes:null,fx:null}]};
+ const lanes=[16,32].map(length=>({sequence:{...seq,length},engine:'internal',tone:DEFAULT_TONE_SETTINGS,arp:DEFAULT_ARP,level:1,muted:false,solo:false}));
+ const original=JSON.stringify(lanes);localStorage.setItem('pulse.track-deck.v2',original);
+ const commands=()=>vi.mocked(invoke).mock.calls.flatMap(([op,args])=>op==='pulse_transport_action'?[(args as any).command]:[]);
+ const phase=(length:number,epoch:number,position:number,cycle=0)=>({position,cycle,length,epoch,note:60,bpm:120});
+ const settle=async()=>{await act(async()=>{vi.advanceTimersByTime(35);});};
+ await act(async()=>{render(<App/>);});
+ await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Play gesture loop'}));});
+ const batch=commands().find(c=>c.op==='transport_batch_start')!;
+ expect(batch.plans.map((p:any)=>p.length)).toEqual([16,32]);
+ notes.clockFrame=30000;notes.phase=[phase(16,batch.plans[0].epoch,4),phase(32,batch.plans[1].epoch,4)];await settle();
+ const length=screen.getByRole('combobox',{name:'Sequence length'}) as HTMLSelectElement;
+ expect(length.disabled).toBe(false);expect(length.value).toBe('16');
+ fireEvent.change(length,{target:{value:'64'}});
+ expect(length.value).toBe('64');expect(length.title).toContain('next loop boundary');
+ await settle();
+ const changed=commands().filter(c=>c.op==='transport_plan');expect(changed).toHaveLength(1);
+ expect(changed[0]).toMatchObject({track:0,length:64,startFrame:0});
+ expect(commands().filter(c=>c.op==='transport_stop')).toHaveLength(0);
+ // While the old native epoch still sounds, requested length is visible but
+ // the loop timer's position and actual length remain on the old cycle.
+ expect(length.value).toBe('64');expect(length.title).toContain('Applies at the next loop boundary');
+ notes.clockFrame=98000;notes.phase=[phase(64,changed[0].epoch,0,1),phase(32,batch.plans[1].epoch,16)];await settle();
+ expect(length.value).toBe('64');expect(length.title).not.toBe('Applies at the next loop boundary');
+ expect(initialDeck()[0].sequence).toEqual(lanes[0].sequence);expect(initialDeck()[0].length).toBe(64);expect(initialDeck()[1].sequence).toEqual(lanes[1].sequence);
+ await act(async()=>{fireEvent.change(screen.getByLabelText('Active track'),{target:{value:'1'}});});
+ expect(length.value).toBe('32');expect(commands().filter(c=>c.op==='transport_plan')).toHaveLength(1);
+ expect(localStorage.getItem('pulse.track-deck.v2')).toBe(original);
 });
 
 it('native Harmony scope changes only target plans at one sample, preserves SHIFT offsets and UNIFY is explicit',async()=>{
@@ -524,4 +560,20 @@ it('Undo of ARP and tempo while stopped reuses the ready native graph',async()=>
  fireEvent.change(screen.getByLabelText('ARP Pattern'),{target:{value:'up'}});await edit('undo');expect((screen.getByLabelText('ARP Pattern') as HTMLSelectElement).value).toBe(original);
  await edit('redo');expect((screen.getByLabelText('ARP Pattern') as HTMLSelectElement).value).toBe('up');
  expect(vi.mocked(invoke).mock.calls.filter(c=>(c[1] as any)?.command?.op==='configure_engines')).toHaveLength(1);
+});
+
+it('native master LOUD is explicit, default off, toggles only the master bus and leaves OUTPUT/project track mix unchanged',async()=>{
+ notes.native=true;const {invoke}=await import('@tauri-apps/api/core');
+ await act(async()=>{render(<App/>);});
+ const button=screen.getByRole('button',{name:'Master LOUD boost'});
+ const slider=screen.getByRole('slider',{name:'Master output volume'}) as HTMLInputElement;
+ const previous=slider.value,mixCount=notes.mix.mock.calls.length;
+ const commands=()=>vi.mocked(invoke).mock.calls.flatMap(([op,args])=>op==='pulse_transport_action'&&(args as any)?.command?.op==='master_loud'?[(args as any).command]:[]);
+ expect(button.getAttribute('aria-pressed')).toBe('false');expect(commands()).toEqual([]);
+ await act(async()=>{fireEvent.click(button);});
+ expect(button.getAttribute('aria-pressed')).toBe('true');expect(commands()).toEqual([{op:'master_loud',enabled:true}]);
+ expect(slider.value).toBe(previous);expect(notes.mix.mock.calls.length).toBe(mixCount);
+ await act(async()=>{fireEvent.click(button);});
+ expect(button.getAttribute('aria-pressed')).toBe('false');expect(commands()).toEqual([{op:'master_loud',enabled:true},{op:'master_loud',enabled:false}]);
+ expect(slider.value).toBe(previous);expect(notes.mix.mock.calls.length).toBe(mixCount);
 });

@@ -262,6 +262,15 @@ func patchName(_ raw:Data)->String? {
     return String(meta[name.upperBound...].dropLast())
 }
 // Dexed 1.1.1 default bank, paired MIDI 48/60 velocity 100 and 0.08 fader.
+// Pure transfer function: all historic 0..1 values remain identical. The
+// last 0.2 is a manual +12 dB extension AFTER the lane limiter. The summed
+// master limiter stays downstream; track level remains capped by master().
+func factoryGainPlan(_ raw:Float)->(preDb:Float,postGain:Float){
+    let v=max(0,min(1.2,raw)),x=max(0,min(1,(v-0.8)/0.2))
+    let preDb:Float = v==0 ? -96 : 12.0+(v<=0.8 ? Float(20*log10(Double(v/0.8))) : x*6)
+    let postDb=x*12+max(0,min(1,(v-1.0)/0.2))*12
+    return (preDb,Float(pow(10.0,Double(postDb)/20.0)))
+}
 // Static per-voice trim: median Internal RMS reference, peak headroom, max +24 dB.
 // This is upstream of the lane limiter and never changes user Gain, mixer or other tracks.
 let dexedTrimDB: [String:Float] = ["Say Again.":15.5,"LAURIE":10.0,"Beatmehrdr":15.0,"PHAROH":13.0,"Chroma 5 Y":12.0,"Lavitar  Y":6.0,"SloSwl //Y":14.0,"OB GenvivY":8.5,"SAW EM UP":12.5,"LFORez ++Y":9.5,"ENCOUNTERS":6.0,"Thunder  3":10.5,"EchoEcho 3":10.5,"-ANALOG 1-":13.0,"P.ICE 25.1":13.5,"FLEXI    4":14.0,"ARP 2600":19.5,"Arp+BuzzRs":10.5,"TRW":17.5,"MIRIDOR 1":24.0,"DEVIL TACK":14.5,"RUMBLE   1":24.0,"CASCADE 21":24.0,"C,D,Eb,F":13.5,"TundStatc^":12.0,"-WOBBLE 1-":9.5,"FILTER-SWP":24.0,"SAHARA":13.5,"ELECTRON 1":15.5,"BANKS, T.":5.0,"Slow3D Pad":12.0,"LFO SWEEP":24.0]
@@ -387,11 +396,13 @@ final class Host {
         // Static voice compensation from identical-note offline measurements, upstream of the limiter.
         // Do not normalize the body of short plucks: that would destroy their transient dynamics.
         outputFilter.globalGain=[Float(12.5),17,16,14,15][index]
+        master(level,muted) // remove any prior factory post gain on this idle/recycled voice
     }
     func parameters(_ values:[String:Any]) throws {
         let names=["attack":"A Amp EG Attack","decay":"A Amp EG Decay","sustain":"A Amp EG Sustain","release":"A Amp EG Release","gain":"A Volume"]
         for (key,raw) in values {
-            guard let value=raw as? Double,value.isFinite,value>=0,value<=1 else{throw HostError.invalid(key)}
+            let upper:Double=plugin=="surge" && voice>=voices.count && key=="gain" ? 1.2:1.0
+            guard let value=raw as? Double,value.isFinite,value>=0,value<=upper else{throw HostError.invalid(key)}
             if key=="cutoff" {cutoff(Float(value))}
             else if key=="resonance" {resonance(Float(value))}
             else if plugin=="dexed" && key=="gain" {try setDexedGain(Float(value))}
@@ -401,14 +412,13 @@ final class Host {
             else {throw HostError.invalid(key)}
         }
     }
-    // Factory gain: 80% preserves the calibrated +12 dB input trim.
-    // Above unity split the 18 dB reserve: 6 dB before the lane limiter,
-    // 12 dB after it. Extra pre-limiter gain alone was being compressed,
-    // making the final part of Gain ineffective. Master limiter remains.
+    // Factory gain reserve preserves both the calibrated 80% and historic 100%;
+    // new >100% values add smooth downstream amplification, not pre-limiter
+    // saturation. Final summed master limiter remains in the graph.
     func setFactoryGain(_ raw:Float){
-        let v=max(0,min(1,raw)),x=max(0,min(1,(v-0.8)/0.2))
-        outputFilter.globalGain = v==0 ? -96 : 12.0+(v<=0.8 ? Float(20*log10(Double(v/0.8))) : x*6)
-        factoryPostGain=Float(pow(10.0,Double(x*12)/20.0))
+        let plan=factoryGainPlan(raw)
+        outputFilter.globalGain=plan.preDb
+        factoryPostGain=plan.postGain
         master(level,muted)
     }
     // 80% = calibrated unity; 80..100% adds a bounded 0..18 dB pre-limiter boost.
@@ -647,7 +657,15 @@ do {
  let engine=AVAudioEngine(),sum=AVAudioMixerNode()
  let fmt=AVAudioFormat(standardFormatWithSampleRate:48000,channels:2)!
  let finalLimiter=AVAudioUnitEffect(audioComponentDescription:AudioComponentDescription(componentType:kAudioUnitType_Effect,componentSubType:kAudioUnitSubType_PeakLimiter,componentManufacturer:kAudioUnitManufacturer_Apple,componentFlags:0,componentFlagsMask:0))
- engine.attach(sum);engine.attach(finalLimiter);engine.connect(sum,to:finalLimiter,format:fmt);engine.connect(finalLimiter,to:engine.mainMixerNode,format:fmt)
+ // If the optional Apple AU is unavailable, retain the original dry graph.
+ let masterLoud=try? MasterLoud()
+ let preLimiter:AVAudioMixerNode
+ engine.attach(sum);engine.attach(finalLimiter)
+ if let loud=masterLoud {
+   preLimiter=AVAudioMixerNode();engine.attach(loud.effect);engine.attach(preLimiter)
+   engine.connect(sum,to:loud.effect,format:fmt);engine.connect(loud.effect,to:preLimiter,format:fmt)
+ }else{preLimiter=sum}
+ engine.connect(preLimiter,to:finalLimiter,format:fmt);engine.connect(finalLimiter,to:engine.mainMixerNode,format:fmt)
  engine.mainMixerNode.outputVolume=CommandLine.arguments.contains("--silent-test") ? 0:1
  var hosts:[Int:Host]=[:]
  // One owner per lane. A new native graph is prepared from a validated
@@ -700,7 +718,7 @@ do {
    }else{meterModes[track]=installMeter(h.meteredOutput,track);guard sc_attach_midi(h.instrument.audioUnit,Int32(track))==noErr else{throw HostError.invalid("Surge native clock attachment")}}
  }
  for (track,preset) in internalPlan.sorted(by:{$0.key<$1.key}){let n=try NativeInternal(track:track,preset:preset,engine:engine,sum:sum,format:fmt);internals[track]=n;meterModes[track]=installMeter(n.meteredOutput,track)}
- meterModes[12]=installMeter(sum,12)
+ meterModes[12]=installMeter(preLimiter,12) // actual signal after optional LOUD, before master limiter
  let renderUnit=sum.auAudioUnit
  let _observer=renderUnit.token(byAddingRenderObserver:{flags,t,n,bus in pm_render(flags.rawValue,t.pointee.mSampleTime,t.pointee.mFlags.rawValue & 1,n)})
  pm_render_init()
@@ -722,7 +740,7 @@ do {
  var pluginCatalogs:[String:Any]=hosts.values.first(where:{$0.plugin=="dexed"}).map{["dexed":ready($0)]} ?? [:]
  if !factoryVoices.isEmpty {pluginCatalogs["surge"]=["presets":surgeNames,"catalog":surgeCatalog]}
  let laneToneDefaults:[Any]=(0..<12).map{track in hosts[track]?.loadedDefaults ?? [:]}
- let prepared:[String:Any]=["pluginCatalogs":pluginCatalogs,"ok":true,"ready":true,"presets":surgeNames,"defaults":defaults,"voice":0,"laneToneDefaults":laneToneDefaults,"liveVoiceTracks":Array(pairs.keys).sorted(),"layout":layout,"lanePresets":(0..<12).map{planned[$0] ?? internalPlan[$0] ?? 0}]
+ let prepared:[String:Any]=["masterLoudAvailable":masterLoud != nil,"pluginCatalogs":pluginCatalogs,"ok":true,"ready":true,"presets":surgeNames,"defaults":defaults,"voice":0,"laneToneDefaults":laneToneDefaults,"liveVoiceTracks":Array(pairs.keys).sorted(),"layout":layout,"lanePresets":(0..<12).map{planned[$0] ?? internalPlan[$0] ?? 0}]
  emit(prepared)
  var autoLanes:[MixAutoLane]?;var autoMaster=0.25;var autoMasterMuted=false
  var autoLast=[Int:(Double,Double,Bool)]();var globalTimeline:GlobalMixTimeline?
@@ -765,6 +783,14 @@ do {
        guard let data=line.data(using:.utf8),let d=try JSONSerialization.jsonObject(with:data) as? [String:Any],let op=d["op"] as? String else{throw HostError.invalid("command")}
        func num(_ key:String)throws->Double{guard let n=d[key] as? Double,n.isFinite else{throw HostError.invalid(key)};return n}
        func midi(_ key:String)throws->UInt8{let n=try num(key);guard n>=0 && n<=127 && n.rounded()==n else{throw HostError.invalid(key)};return UInt8(n)}
+       if op=="master_loud_status"{
+         if let loud=masterLoud{emit(try loud.status())}else{emit(["ok":true,"available":false])};return
+       }
+       if op=="master_loud"{
+         guard let loud=masterLoud,let enabled=d["enabled"] as? Bool else{throw HostError.invalid("Master LOUD unavailable or invalid")}
+         try loud.setEnabled(enabled)
+         emit(try loud.status());return
+       }
        if op=="automation_mix"{
          guard let raw=d["tracks"] as? [[String:Any]],raw.count==12,let master=d["master"] as? Double,master.isFinite,(0...1).contains(master),let muted=d["masterMuted"] as? Bool else{throw HostError.invalid("automation mix")}
          let candidate=try raw.map(parseMixAutoLane) // validate before replacing current config
@@ -883,7 +909,7 @@ do {
           case "master":let level=Float(try num("level")),muted=d["muted"] as? Bool ?? true;if autoLanes==nil{for item in pairs[track] ?? [h]{item.master(level,muted)}}
           case "pan":let value=Float(max(-1,min(1,try num("value"))));if autoLanes==nil{for item in pairs[track] ?? [h]{item.lane.pan=value}}
           case "cutoff":h.cutoff(Float(try num("value")))
-          case "parameters":guard let v=d["values"] as? [String:Any] else{throw HostError.invalid("parameters")};try h.parameters(v)
+          case "parameters":guard let v=d["values"] as? [String:Any] else{throw HostError.invalid("parameters")};if let expected=d["expectedVoice"] as? Int,expected != h.voice{break};try h.parameters(v)
           case "note":h.note(try midi("note"),try midi("velocity"))
           case "pulse":h.pulse(try midi("note"),try midi("velocity"),try num("seconds"))
           case "off":h.off()

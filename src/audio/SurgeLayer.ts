@@ -1,6 +1,6 @@
 import {NativePcmSource} from './StereoBus';
 import { invoke } from '@tauri-apps/api/core';
-import {DEXED_DEFAULTS,dexedPatch,normalizeTonePatch, type TonePatch, type ToneValues, INTERNAL_DEFAULTS} from './ToneControls';
+import {DEXED_DEFAULTS,dexedPatch,surgeTonePatch, type TonePatch, type ToneValues, INTERNAL_DEFAULTS} from './ToneControls';
 type Send = (command:string,args?:Record<string,unknown>)=>Promise<unknown>;
 export type VoiceCatalogEntry={index:number;id:string;name:string;category:string;bank:string};
 export type HostResponse = {ok:boolean;liveVoiceTracks?:number[];startupFallback?:boolean;ready?:boolean;presets?:string[];defaults?:ToneValues[];voice?:number;layout?:string[];lanePresets?:number[];laneToneDefaults?:TonePatch[];plugin?:string;lanePlugins?:string[];pluginCatalogs?:Record<string,{presets:string[];defaults?:ToneValues[];catalog?:VoiceCatalogEntry[]}>};
@@ -57,7 +57,7 @@ export class SurgeLayer {
     if(g!==this.generation)return [];
     if(!result.ok||!result.ready||!result.presets?.length)throw Error('Surge host not ready');
     this.plugin=result.plugin??'surge';this.presets=result.presets;this.defaults=result.defaults??(this.plugin==='dexed'?[DEXED_DEFAULTS]:[]);this.voice=result.voice??0;
-    try{const next=((preferred%this.presets.length)+this.presets.length)%this.presets.length;if(next!==this.voice){await this.send('surge_action',{command:{op:'preset',index:next}});this.voice=next;}if(Object.keys(patch).length)await this.send('surge_action',{command:{op:'parameters',values:normalizeTonePatch(patch)}});await this.send('surge_action',{command:{op:'master',level:this.pcm?1:level,muted:this.pcm?false:muted}});}
+    try{const next=((preferred%this.presets.length)+this.presets.length)%this.presets.length;if(next!==this.voice){await this.send('surge_action',{command:{op:'preset',index:next}});this.voice=next;}if(Object.keys(patch).length)await this.send('surge_action',{command:this.parameterAction(this.normalizedTone(patch))});await this.send('surge_action',{command:{op:'master',level:this.pcm?1:level,muted:this.pcm?false:muted}});}
     catch(e){await this.send('surge_stop').catch(()=>{});throw e;}
     this.active=true;
     if(this.pcm){const context=this.pcm.context;const source=new NativePcmSource(context,this.pcm.destination,frames=>this.pullPcm(frames,g),message=>this.fail(g,message));this.pcmSource=source;try{await source.start();source.setGain(level,muted);}catch(e){source.stop();this.active=false;await this.send('surge_stop').catch(()=>{});throw e;}}
@@ -106,11 +106,18 @@ export class SurgeLayer {
       }
     }).catch(e=>{this.fail(g,e)}).finally(()=>{this.cutoffQueued=false;if(this.active&&this.latestCutoff!==undefined){const value=this.latestCutoff;this.latestCutoff=undefined;this.cutoff(value);}});
   }
-  parameters(patch:TonePatch){const values=this.plugin==='dexed'?dexedPatch(patch):normalizeTonePatch(patch);if(Object.keys(values).length)this.enqueue({op:'parameters',values});}
+  private normalizedTone(patch:TonePatch):TonePatch{return this.plugin==='dexed'?dexedPatch(patch):surgeTonePatch(patch,this.voice);}
+  private parameterAction(values:TonePatch):Action{
+    // A factory-only extended Gain command can still be queued while the
+    // native standby adopts a different voice. Discard it there rather than
+    // applying it to that new voice or treating it as a fatal host error.
+    return {op:'parameters',values,...((values.gain??0)>1?{expectedVoice:this.voice}:{})};
+  }
+  parameters(patch:TonePatch){const values=this.normalizedTone(patch);if(Object.keys(values).length)this.enqueue(this.parameterAction(values));}
   modulate(patch:TonePatch){
-    if(!this.active)return;this.pendingTone={...this.pendingTone,...(this.plugin==='dexed'?dexedPatch(patch):normalizeTonePatch(patch))};if(this.modQueued)return;
+    if(!this.active)return;this.pendingTone={...this.pendingTone,...this.normalizedTone(patch)};if(this.modQueued)return;
     this.modQueued=true;const g=this.generation;
-    this.queue=this.queue.then(async()=>{const values=this.pendingTone;this.pendingTone=null;if(values&&this.active&&g===this.generation)await this.send('surge_action',{command:{op:'parameters',values}});}).catch(e=>{this.fail(g,e)}).finally(()=>{this.modQueued=false;if(this.pendingTone&&this.active)this.modulate(this.pendingTone);});
+    this.queue=this.queue.then(async()=>{const values=this.pendingTone;this.pendingTone=null;if(values&&this.active&&g===this.generation)await this.send('surge_action',{command:this.parameterAction(values)});}).catch(e=>{this.fail(g,e)}).finally(()=>{this.modQueued=false;if(this.pendingTone&&this.active)this.modulate(this.pendingTone);});
   }
   master(level:number,muted:boolean){if(this.pcmSource)this.pcmSource.setGain(level,muted);else this.enqueue({op:'master',level,muted});}
   pan(value:number){this.enqueue({op:'pan',value});}

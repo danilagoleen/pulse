@@ -224,7 +224,10 @@ it('track gain knob gives a visible value and supports keyboard and reset',()=>{
  render(<PerformanceA2 {...p} loop={loop} tracks={[{id:0,engine:'internal',level:0,muted:false,solo:false,loop,note:null,octave:0,range:3}]} activeTrack={0} onTrackMix={onTrackMix} onLoopLength={onLoopLength}/>);
  const gain=screen.getByRole('slider',{name:'Track gain'});expect(gain.getAttribute('aria-valuenow')).toBe('0');fireEvent.keyDown(gain,{key:'ArrowUp'});expect(onTrackMix).toHaveBeenLastCalledWith({level:.01});
  fireEvent.doubleClick(gain);expect(onTrackMix).toHaveBeenLastCalledWith({level:1});
- const length=screen.getByLabelText('Sequence length') as HTMLInputElement;expect(length.disabled).toBe(false);expect(length.value).toBe('32');fireEvent.change(length,{target:{value:'64'}});expect(onLoopLength).toHaveBeenCalledWith(64);
+ const length=screen.getByRole('combobox',{name:'Sequence length'}) as HTMLSelectElement;expect(length.disabled).toBe(false);expect(length.value).toBe('32');
+ expect([...length.options].map(o=>Number(o.value)).sort((a,b)=>a-b)).toEqual(Array.from({length:256},(_,i)=>i+1));
+ fireEvent.change(length,{target:{value:'64'}});expect(onLoopLength).toHaveBeenCalledWith(64);
+ fireEvent.change(length,{target:{value:'17'}});expect(onLoopLength).toHaveBeenCalledWith(17);
 });
 
 it('moves the single ARP control set below Harmony only on a roomy viewport',async()=>{

@@ -26,7 +26,7 @@ PULSE supports an explicitly granted, local MCP track interface. An agent can re
 
 ## Get PULSE
 
-PULSE 0.17.0 is available as source. The previous PULSE 0.15.6 is available as source and as a [macOS Apple silicon DMG preview](https://github.com/danilagoleen/pulse/releases/tag/v0.15.6). Download the [DMG](https://github.com/danilagoleen/pulse/releases/download/v0.15.6/PULSE_0.15.6_aarch64_preview.dmg) and [SHA-256 checksum](https://github.com/danilagoleen/pulse/releases/download/v0.15.6/PULSE_0.15.6_aarch64_preview.sha256). The [binary notice verification](https://github.com/danilagoleen/pulse/releases/download/v0.15.6/BINARY_NOTICE_VERIFICATION.md) is included in the release. The built-in instrument and camera tracking do not require an external synthesizer.
+PULSE 0.18.0 is available as source, adding sequence length controls, per-voice Surge gain, and the optional master LOUD control (off by default). The previous PULSE 0.15.6 is available as source and as a [macOS Apple silicon DMG preview](https://github.com/danilagoleen/pulse/releases/tag/v0.15.6). Download the [DMG](https://github.com/danilagoleen/pulse/releases/download/v0.15.6/PULSE_0.15.6_aarch64_preview.dmg) and [SHA-256 checksum](https://github.com/danilagoleen/pulse/releases/download/v0.15.6/PULSE_0.15.6_aarch64_preview.sha256). The [binary notice verification](https://github.com/danilagoleen/pulse/releases/download/v0.15.6/BINARY_NOTICE_VERIFICATION.md) is included in the release. The built-in instrument and camera tracking do not require an external synthesizer.
 
 1. Download the DMG from the official GitHub Releases page and compare its SHA-256 checksum with the value published alongside it.
 2. Open the DMG and drag PULSE into Applications.

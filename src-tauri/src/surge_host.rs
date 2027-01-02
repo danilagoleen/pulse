@@ -118,7 +118,11 @@ impl SurgeHostState {
             if let Some(patch)=lane.get("patch"){
                 let patch=patch.as_object().ok_or("Invalid tone parameters")?;
                 if lane.get("engine").and_then(Value::as_str)==Some("dexed") && patch.keys().any(|k|!["cutoff","resonance","gain"].contains(&k.as_str())){return Err("Unsupported Dexed parameter".into())}
-                if patch.iter().any(|(k,v)|!["attack","decay","sustain","release","cutoff","resonance","gain"].contains(&k.as_str())||v.as_f64().is_none_or(|x|!x.is_finite()||!(0.0..=1.0).contains(&x))){return Err("Invalid tone parameter".into())}
+                let factory=lane.get("engine").and_then(Value::as_str)==Some("surge")&&lane.get("preset").and_then(Value::as_u64).is_some_and(|i|i>=5);
+                if patch.iter().any(|(k,v)|{
+                    let upper=if factory&&k=="gain"{1.2}else{1.0};
+                    !["attack","decay","sustain","release","cutoff","resonance","gain"].contains(&k.as_str())||v.as_f64().is_none_or(|x|!x.is_finite()||!(0.0..=upper).contains(&x))
+                }){return Err("Invalid tone parameter".into())}
             }
         }
         Ok(surge)
@@ -165,7 +169,7 @@ impl SurgeHostState {
         let op=command.get("op").and_then(Value::as_str).ok_or("Missing transport command")?;
         if op=="configure_engines"{return self.configure(command.get("layout").cloned().ok_or("Missing layout")?)}
         let _guard=self.startup.lock().map_err(|_|"Native transport lock poisoned")?;
-        if !["transport_clock","transport_stats","transport_batch_start","transport_plan","transport_stop","transport_live","voice_prepare","voice_status","voice_cancel","automation_mix"].contains(&op){return Err("Unsupported transport command".into())}
+        if !["transport_clock","transport_stats","transport_batch_start","transport_plan","transport_stop","transport_live","voice_prepare","voice_status","voice_cancel","automation_mix","master_loud","master_loud_status"].contains(&op){return Err("Unsupported transport command".into())}
         let host=self.shared.lock().map_err(|_|"Native host lock poisoned")?.as_ref().cloned().ok_or("Native host not running")?;
         let invalidate=op=="voice_prepare";let result=host.lock().map_err(|_|"Native host poisoned")?.send(command);if invalidate&&result.is_ok(){*self.layout.lock().map_err(|_|"Native layout state poisoned")?=None;}result
     }
@@ -275,6 +279,16 @@ mod tests{
   lanes[1]["engine"]=json!("external");assert!(SurgeHostState::validate_layout(&json!(lanes)).is_err());
   lanes[1]["engine"]=json!("surge");lanes[1]["preset"]=json!(4096);assert!(SurgeHostState::validate_layout(&json!(lanes)).is_err());
   lanes.pop();assert!(SurgeHostState::validate_layout(&json!(lanes)).is_err());
+ }
+ #[test] fn only_factory_gain_accepts_extended_manual_headroom(){
+  let mut lanes:Vec<Value>=(0..12).map(|_|json!({"engine":"internal","preset":0})).collect();
+  lanes[0]=json!({"engine":"surge","preset":5,"patch":{"gain":1.2,"cutoff":1.0}});
+  assert_eq!(SurgeHostState::validate_layout(&json!(lanes)).unwrap(),vec![0]);
+  lanes[0]["patch"]["gain"]=json!(1.21);assert!(SurgeHostState::validate_layout(&json!(lanes)).is_err());
+  lanes[0]["patch"]["gain"]=json!(1.2);lanes[0]["patch"]["cutoff"]=json!(1.1);assert!(SurgeHostState::validate_layout(&json!(lanes)).is_err());
+  lanes[0]["patch"]["cutoff"]=json!(1.0);lanes[0]["preset"]=json!(4);assert!(SurgeHostState::validate_layout(&json!(lanes)).is_err());
+  lanes[0]["engine"]=json!("dexed");lanes[0]["preset"]=json!(0);assert!(SurgeHostState::validate_layout(&json!(lanes)).is_err());
+  lanes[0]["engine"]=json!("internal");assert!(SurgeHostState::validate_layout(&json!(lanes)).is_err());
  }
  #[test] fn twelve_track_slots_and_strict_bounds(){
   assert!(SurgeHostState::valid(0).is_ok());

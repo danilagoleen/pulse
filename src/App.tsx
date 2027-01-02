@@ -331,6 +331,13 @@ function App() {
   const [masterOutput, setMasterOutput] = useState(initialMaster.level);
   const [masterMuted, setMasterMuted] = useState(initialMaster.muted);
   const masterRef=useRef(initialMaster);
+  const [masterLoud,setMasterLoud]=useState(false),[masterLoudBusy,setMasterLoudBusy]=useState(false),[masterLoudAvailable,setMasterLoudAvailable]=useState(false);
+  const masterLoudRef=useRef(false),masterLoudBusyRef=useRef(false);
+  const requestMasterLoud=async(enabled:boolean)=>{
+    const ack=await invoke<{ok:boolean;enabled:boolean}>('pulse_transport_action',{command:{op:'master_loud',enabled}});
+    if(!ack.ok||ack.enabled!==enabled)throw Error('Master LOUD acknowledgement invalid');
+  };
+
   const [isLeftHandNotes, setIsLeftHandNotes] = useState(resumeControls?.leftNotes??toneSettings.leftNotes);
   const [playMode, setPlayMode] = useState<'legato' | 'arpeggio' | 'normal'>('normal');
   const [beatQuantization] = useState<'off' | 'quarter' | 'eighth' | 'sixteenth'>('off');
@@ -874,8 +881,13 @@ function App() {
   });
   const prepareNativeLayout=async(tracks:TrackData[],voiceIds?:(string|null)[])=>{
     const layout=nativeLayout(tracks).map((l,i)=>voiceIds?.[i]?{...l,voiceId:voiceIds[i]}:l);
-    const result=await invoke<HostResponse>('pulse_transport_action',{command:{op:'configure_engines',layout}});
+    const result=await invoke<HostResponse&{masterLoudAvailable?:boolean}>('pulse_transport_action',{command:{op:'configure_engines',layout}});
     if(!result.ok||!result.ready||!result.layout||!result.lanePresets||result.layout.length!==layout.length||layout.some((l,i)=>l.engine!==result.layout?.[i]||l.preset!==result.lanePresets?.[i]))throw Error('Native engine layout failed verification');
+    setMasterLoudAvailable(result.masterLoudAvailable===true);
+    if(masterLoudRef.current){
+      try{if(!result.masterLoudAvailable)throw Error('Master LOUD unavailable');await requestMasterLoud(true);}
+      catch(e){masterLoudRef.current=false;setMasterLoud(false);setTrackError('Master LOUD: '+String(e));}
+    }
     autoKey.current='';autoSentRevision.current=-1;autoRevision.current++;
     if(result.startupFallback)setTrackError('Audio ready. Live voice standby unavailable; use Stop to select voices.');
     return result;
@@ -1587,6 +1599,14 @@ function App() {
     }
   };
 
+  const toggleMasterLoud=async()=>{
+    if(!isTauri()||!masterLoudAvailable||switchingEngineRef.current||masterLoudBusyRef.current)return;
+    masterLoudBusyRef.current=true;setMasterLoudBusy(true);
+    const enabled=!masterLoudRef.current;
+    try{await requestMasterLoud(enabled);masterLoudRef.current=enabled;setMasterLoud(enabled);}
+    catch(e){setTrackError('Master LOUD: '+String(e));}
+    finally{masterLoudBusyRef.current=false;setMasterLoudBusy(false);}
+  };
   const updateMasterOutput = (level: number, muted: boolean) => {
     const before=historyBefore(),continuous=muted===masterRef.current.muted;setMasterOutput(level);setMasterMuted(muted);masterRef.current={level,muted};saveDiagnosticMixer(deckRef.current,masterRef.current);applyTrackMix();historyAfter(before,'Master',continuous?'master:level':undefined);
   };
@@ -2015,10 +2035,12 @@ function App() {
       const initialCheck=jamCheck.current.snapshot;
       let freshClock:OutputClock|undefined;
       if(initialCheck.rhythm)try{freshClock=await invoke<OutputClock>('pulse_transport_action',{command:{op:'transport_clock'}});}catch{}
+      let loudStatus:Record<string,unknown>|null=null;
+      try{loudStatus=await invoke<Record<string,unknown>>('pulse_transport_action',{command:{op:'master_loud_status'}});}catch{}
       // A local timestamp pair is advisory only, never a scheduling permission.
       const check=jamCheck.current.snapshot;
       if(!deckRef.current.some((d,id)=>ownsJamTrack(jamGrants.current,id,d.sequence)))return {enabled:false,hint:'Select a stopped track, click MCP in PULSE'};
-      return {enabled:true,bpm:currentBPMRef.current||120,harmony:harmonyRef.current.global,clockFrame:nativeFrame()??null,grid:{stepsPerBeat:4,beatsPerBar:4,source:'native sequencer; external rhythm advisory, no acoustic phase lock',anchor:nativeTempo.current},activeTrack:activeTrackRef.current+1,check:{...check,rhythmFreshAtRead:rhythmFreshAtClock(check.rhythm??undefined,freshClock)},autoListen:autoListen.current?.snapshot??initialAutoListen(),tracks:deckRef.current.map((d,id)=>{
+      return {enabled:true,master:{level:masterRef.current.level,muted:masterRef.current.muted,meter:nativeMeter.current?.master??null,loud:loudStatus},bpm:currentBPMRef.current||120,harmony:harmonyRef.current.global,clockFrame:nativeFrame()??null,grid:{stepsPerBeat:4,beatsPerBar:4,source:'native sequencer; external rhythm advisory, no acoustic phase lock',anchor:nativeTempo.current},activeTrack:activeTrackRef.current+1,check:{...check,rhythmFreshAtRead:rhythmFreshAtClock(check.rhythm??undefined,freshClock)},autoListen:autoListen.current?.snapshot??initialAutoListen(),tracks:deckRef.current.map((d,id)=>{
         const h=trackHarmony(harmonyRef.current,id),actual=harmonyForSound(id),loop=loopsRef.current[id]?.snapshot();
         return {track:id+1,owned:ownsJamTrack(jamGrants.current,id,d.sequence),empty:!d.sequence,mode:loop?.mode??'idle',step:loop?.step??0,length:loop?.length??16,cycle:loop?.cycle??0,harmony:h,tonic:CAMELOT_TO_KEY[h.camelot],soundingHarmony:{...actual,tonic:CAMELOT_TO_KEY[actual.camelot]},engine:d.engine,level:d.level,muted:d.muted,playable:ownsJamTrack(jamGrants.current,id,d.sequence)?performanceNotes(h.camelot,h.scale,d.tone.octave,d.tone.range):undefined};
       })};
@@ -2329,7 +2351,7 @@ function App() {
       bpm={currentBPM || 120} tempoMode={tempoMode} beatPhase={beatPhase}
       hasPhase={isSmartAudioActive && _isBPMTracking && tempoMode === "auto" && bpmConfidence >= DEFAULT_BPM_LOCK_POLICY.minConfidenceToUpdate}
       pendingVoice={voicePending.current.get(activeTrack)} presetNames={canUseSurge?surgeNames:internalPresetNames} presetIndex={canUseSurge?surgePreset:internalPresetIndex} externalMidi={Boolean(canUseExternalMidi)} engine={audioLayerMode} engineBusy={surgeBusy} engineError={surgeError} onSelectEngine={mode=>{void selectAudioEngine(mode);}} adsr={adsrDebug} arp={arpGrooveDebug} arpSettings={arpSettings} effectiveArpRate={effectiveArpRate} onArpSettings={changeArpSettings}
-      masterOutput={masterOutput} masterMuted={masterMuted} onReadStereoMeter={()=>nativeMeter.current?.master??null} onMasterOutput={level => updateMasterOutput(level, masterMuted)} onMasterMute={() => updateMasterOutput(masterOutput, !masterMuted)}
+      masterOutput={masterOutput} masterMuted={masterMuted} masterLoud={masterLoud} masterLoudBusy={masterLoudBusy||surgeBusy} onToggleMasterLoud={masterLoudAvailable?toggleMasterLoud:undefined} onReadStereoMeter={()=>nativeMeter.current?.master??null} onMasterOutput={level => updateMasterOutput(level, masterMuted)} onMasterMute={() => updateMasterOutput(masterOutput, !masterMuted)}
       onStart={() => {stereoBusRef.current?.resume();setIsSimulating(false); void startTracking();}} onStop={() => {void stopTracking();}}
       onSmartAudio={() => {void toggleSmartAudio();}} autoListen={isTauri()?autoSnapshot:undefined} onToggleAutoListen={isTauri()?toggleAutoListen:undefined} onTapDownbeat={isTauri()?()=>{void autoListen.current?.tapDownbeat();}:undefined} checkStatus={autoActive?{phase:'idle'}:checkStatus} checkSource={autoActive?undefined:checkSource} harmonyCheckResult={autoActive?autoSnapshot.latestHarmony:checkHarmony} bpmCheckResults={autoActive?autoSnapshot.latestBpm:checkBpm} onCheck={isTauri()?manualCheck:undefined} onAcceptCheckHarmony={acceptCheckHarmony} onAcceptCheckBpm={setManualTempo} onCancelCheck={()=>checkRef.current?.cancel()} onSwap={() => changeHands(!isLeftHandNotes)} onFrameSize={setFrameSize}
       octave={toneSettings.octave} onOctave={changeOctave} noteRange={toneSettings.range} onNoteRange={changeRange} toneOpen={toneOpen} onToneOpen={editTone} onTonePreview={previewTone} toneValues={liveTone}
